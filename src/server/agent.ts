@@ -82,6 +82,8 @@ import {
   normalizeServerModel,
   serviceTierFromModelOptions,
 } from "./provider-catalog"
+import type { ProviderModelCache } from "./provider-model-cache"
+import { probeClaudeModels } from "./claude-model-probe"
 import { DEFAULT_IDLE_SESSION_TIMEOUT_MINUTES, providerHasKannaTools, resolveClaudeApiModelId, type ChatProviderPreferences } from "../shared/types"
 import { fallbackTitleFromMessage } from "./generate-title"
 import { asNumber, asRecord } from "../shared/json"
@@ -363,6 +365,9 @@ interface ClaudeSessionState {
   cancelledPromptSeqs: Set<number>
 }
 
+/** A Claude model-list read: a list arrived, the last one was recent enough to skip, or none came. */
+export type ClaudeModelProbeOutcome = "read" | "fresh" | "failed"
+
 export interface AgentCoordinatorArgs {
   store: EventStore
   /** Where `request_secrets` answers are stored. Defaults to this machine's keychain under the store's data dir. */
@@ -373,6 +378,10 @@ export interface AgentCoordinatorArgs {
   cursorManager?: CursorCliManager
   grokManager?: GrokCliManager
   piManager?: PiAgentManager
+  /** Keeps each harness's last model list for the next boot. None in tests. */
+  modelCache?: ProviderModelCache
+  /** Reads Claude Code's model list without a turn. Defaults to the real prompt-less probe. */
+  probeClaudeModels?: (cwd: string) => Promise<ClaudeSdkModelInfo[]>
   resolvePiConnection?: () => Promise<import("./pi-agent").PiConnection | null>
   generateTitle?: (messageContent: string, cwd: string) => Promise<GenerateChatTitleResult>
   startClaudeSession?: (args: {
@@ -1301,9 +1310,14 @@ export class AgentCoordinator {
   private readonly getProviderDefaults: AgentCoordinatorArgs["getProviderDefaults"]
   private reportBackgroundError: ((message: string) => void) | null = null
   private onClaudeRateLimit: ((info: ClaudeRateLimitInfoRaw) => void) | null = null
+  private readonly modelCache: ProviderModelCache | null
   private cursorModelCatalogApplied = false
   private grokModelCatalogApplied = false
   private codexModelCatalogRefresh: Promise<void> | null = null
+  private claudeModelCatalogProbe: Promise<ClaudeModelProbeOutcome> | null = null
+  /** When a Claude model list last arrived, from a probe or a chat's session. */
+  private claudeModelsReadAt = 0
+  private readonly probeClaudeModelsFn: (cwd: string) => Promise<ClaudeSdkModelInfo[]>
   readonly activeTurns = new Map<string, ActiveTurn>()
   readonly drainingStreams = new Map<string, { turn: HarnessTurn }>()
   /**
@@ -1373,9 +1387,11 @@ export class AgentCoordinator {
     this.cursorManager = args.cursorManager ?? new CursorCliManager()
     this.grokManager = args.grokManager ?? new GrokCliManager()
     this.piManager = args.piManager ?? new PiAgentManager()
+    this.modelCache = args.modelCache ?? null
     this.resolvePiConnection = args.resolvePiConnection ?? resolvePiConnection
     this.generateTitle = args.generateTitle ?? generateTitleForChatDetailed
     this.startClaudeSessionFn = args.startClaudeSession ?? startClaudeSession
+    this.probeClaudeModelsFn = args.probeClaudeModels ?? probeClaudeModels
     this.checkSessionArtifactFn = args.checkSessionArtifact ?? checkSessionArtifact
     this.disablePreconfiguredMcp = args.disablePreconfiguredMcp ?? (() => false)
     this.toolGateway = args.toolGateway ?? null
@@ -1445,6 +1461,7 @@ export class AgentCoordinator {
     try {
       const models = await this.grokManager.listModels()
       this.grokModelCatalogApplied = true
+      void this.modelCache?.record("grok", models)
       if (applyGrokModels(models)) {
         this.emitStateChange(undefined, { immediate: true })
       }
@@ -2037,16 +2054,95 @@ export class AgentCoordinator {
 
   private refreshClaudeModelCatalog(session: ClaudeSessionHandle) {
     if (!session.supportedModels) return
-    void session.supportedModels()
-      .then((models) => {
-        if (applyClaudeSdkModels(models)) {
-          this.emitStateChange(undefined, { immediate: true })
-        }
-      })
-      .catch((error) => {
-        const message = error instanceof Error ? error.message : String(error)
-        this.reportBackgroundError?.(`[claude-models] failed to refresh Claude model catalog: ${message}`)
-      })
+    void this.applyClaudeModelsFrom(session).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error)
+      this.reportBackgroundError?.(`[claude-models] failed to refresh Claude model catalog: ${message}`)
+    })
+  }
+
+  private async applyClaudeModelsFrom(session: ClaudeSessionHandle): Promise<boolean> {
+    const models = await session.supportedModels?.()
+    return models ? await this.applyClaudeModels(models) : false
+  }
+
+  /** False for an empty list: nothing was learned, so the caller counts it a failure. */
+  private async applyClaudeModels(models: ClaudeSdkModelInfo[]): Promise<boolean> {
+    if (models.length === 0) return false
+    this.claudeModelsReadAt = Date.now()
+    if (applyClaudeSdkModels(models)) {
+      this.emitStateChange(undefined, { immediate: true })
+    }
+    await this.modelCache?.record("claude", models)
+    return true
+  }
+
+  /**
+   * Read the account's Claude model list without a turn — the Claude analog
+   * of the Codex/Cursor/Grok startup probes. Otherwise the list only arrives
+   * with a chat's first session, and the picker shows the static catalog
+   * until someone sends a message. A live session answers when there is one;
+   * otherwise a prompt-less probe (claude-model-probe.ts) does, at no token
+   * cost. Failure (not installed, signed out, outdated) keeps the cached or
+   * static list. Concurrent callers share one probe.
+   *
+   * `ifOlderThanMs` skips the probe when a list arrived more recently, so the
+   * periodic refresh costs nothing while chats keep the list fresh.
+   */
+  probeClaudeModelCatalog(options?: { ifOlderThanMs?: number }): Promise<ClaudeModelProbeOutcome> {
+    if (this.claudeModelCatalogProbe) return this.claudeModelCatalogProbe
+    if (options?.ifOlderThanMs !== undefined && Date.now() - this.claudeModelsReadAt < options.ifOlderThanMs) {
+      return Promise.resolve("fresh")
+    }
+    this.claudeModelCatalogProbe = (async (): Promise<ClaudeModelProbeOutcome> => {
+      const live = [...this.claudeSessions.values()].find((state) => state.session.supportedModels)
+      try {
+        const read = live
+          ? await this.applyClaudeModelsFrom(live.session)
+          : await this.applyClaudeModels(await this.probeClaudeModelsFn(this.store.dataDir))
+        return read ? "read" : "failed"
+      } catch {
+        // Keep the cached or static list; the refresh loop retries.
+        return "failed"
+      } finally {
+        this.claudeModelCatalogProbe = null
+      }
+    })()
+    return this.claudeModelCatalogProbe
+  }
+
+  /**
+   * Keep the Claude list current while Kanna runs, as T3 Code re-checks its
+   * providers (every 5 minutes, again 30 seconds after a failed check):
+   * Claude Code updates itself and accounts gain models in the meantime. The
+   * first probe runs now. A tick finds the list fresh when a chat's session
+   * brought one within the interval, and probes nothing. Returns a stop
+   * function for shutdown.
+   */
+  startClaudeModelRefresh(args: {
+    intervalMs: number
+    retryMs: number
+    /** Before the first probe, e.g. the login shell's PATH, where `claude` is found. */
+    ready?: Promise<unknown>
+    log?: (outcome: ClaudeModelProbeOutcome) => void
+  }): () => void {
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tick = async (options?: { ifOlderThanMs: number }) => {
+      if (stopped) return
+      const outcome = await this.probeClaudeModelCatalog(options)
+      args.log?.(outcome)
+      if (stopped) return
+      timer = setTimeout(
+        () => void tick({ ifOlderThanMs: args.intervalMs }),
+        outcome === "failed" ? args.retryMs : args.intervalMs,
+      )
+      timer.unref?.()
+    }
+    void Promise.resolve(args.ready).then(() => tick(), () => tick())
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
   }
 
   /**
@@ -2062,6 +2158,7 @@ export class AgentCoordinator {
     try {
       const models = await this.cursorManager.listModels()
       this.cursorModelCatalogApplied = true
+      void this.modelCache?.record("cursor", models)
       if (applyCursorModels(models)) {
         this.emitStateChange(undefined, { immediate: true })
       }
@@ -2085,6 +2182,7 @@ export class AgentCoordinator {
     this.codexModelCatalogRefresh = (async () => {
       try {
         const models = await this.codexManager.listModels(homedir())
+        if (models) void this.modelCache?.record("codex", [...models])
         if (models && applyCodexModels(models)) {
           this.emitStateChange(undefined, { immediate: true })
         }

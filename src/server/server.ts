@@ -1,10 +1,11 @@
 import { homedir } from "node:os"
 import { PerformanceLog } from "./performance-log"
 import path from "node:path"
-import { stat } from "node:fs/promises"
-import { APP_NAME, getDataDir, getRuntimeProfile, LOG_PREFIX } from "../shared/branding"
+import { readFile, realpath, stat } from "node:fs/promises"
+import { APP_NAME, getDataDir, getDataRootDir, getDataRootDirDisplay, getRuntimeProfile, LOG_PREFIX } from "../shared/branding"
 import type { ChatAttachment } from "../shared/types"
 import type { ShareMode } from "../shared/share"
+import { servedFileHeaders } from "../shared/served-files"
 import {
   CLOUD_BROWSER_PATH_PREFIX,
   CLOUD_FLEET_PATH,
@@ -44,9 +45,11 @@ import { handleTranscribe } from "./transcribe"
 import { handleChatWindow } from "./chat-window-route"
 import { handleVisualizationHeights } from "./visualization-heights"
 import { applyPiFaveModels } from "./provider-catalog"
+import { ProviderModelCache } from "./provider-model-cache"
 import { createProcessAuthDeps, ProviderAuthManager } from "./provider-auth"
 import { fetchLatestPackageVersion } from "./cli-runtime"
-import { getMachineDisplayName } from "./machine-name"
+import { getMachineDisplayName, getMachineHostNames } from "./machine-name"
+import { checkRequest, createHostAllowlist, createRefusalLog, isLoopbackBind, parseAllowedHostsFile, refusalResponse } from "./request-guard"
 import { PortTunnelManager } from "./port-tunnels"
 import { TerminalManager } from "./terminal-manager"
 import { UpdateManager } from "./update-manager"
@@ -68,6 +71,10 @@ const MAX_UPLOAD_SIZE_BYTES = 100 * 1024 * 1024
 const STALE_EMPTY_CHAT_PRUNE_INTERVAL_MS = 60 * 1000
 const STALE_CHAT_AUTO_ARCHIVE_INTERVAL_MS = 6 * 60 * 60 * 1000
 const STALE_CHAT_DELETE_INTERVAL_MS = 24 * 60 * 60 * 1000
+// T3 Code's provider re-check cadence: every 5 minutes, and 30 seconds
+// after a failure. A tick probes only when no list arrived in the interval.
+const CLAUDE_MODEL_REFRESH_INTERVAL_MS = 5 * 60 * 1000
+const CLAUDE_MODEL_RETRY_MS = 30 * 1000
 
 async function withOriginAgentCluster(response: Response | Promise<Response> | undefined) {
   const resolved = await response
@@ -135,6 +142,16 @@ export interface StartKannaServerOptions {
    */
   cloud?: CloudRuntime | null
   /**
+   * Names this server answers to beyond loopback names, IP addresses and the
+   * machine's own (`--allow-host`). See request-guard.ts.
+   */
+  allowedHosts?: string[]
+  /**
+   * The server is behind a Cloudflare tunnel whose public hostname it does
+   * not know. Requests the tunnel forwards are answered under any Host.
+   */
+  tunnelHostUnknown?: boolean
+  /**
    * Offer device-code pairing from the sidebar (`/api/cloud/pair-session`).
    * Set by the CLI when this run could host a cloud machine but isn't paired
    * yet; claiming attaches the runtime in place, with no restart.
@@ -149,13 +166,15 @@ export interface StartKannaServerOptions {
    * What the server reaches outside its data dir for: the agent CLIs and
    * Claude sessions it starts, the login shell it takes PATH from, and the
    * LLM provider file. Each defaults to this machine's real one. Booting
-   * runs `codex`, `cursor-agent` and `grok` for their model lists and seeds
+   * runs `claude`, `codex`, `cursor-agent` and `grok` for their model lists and seeds
    * Pi's picker from the file, all into the process-wide provider catalog, so
    * tests pass stand-ins (`__fixtures__/test-server.ts`).
    */
-  machine?: Pick<AgentCoordinatorArgs, "codexManager" | "cursorManager" | "grokManager" | "piManager" | "startClaudeSession"> & {
+  machine?: Pick<AgentCoordinatorArgs, "codexManager" | "cursorManager" | "grokManager" | "piManager" | "startClaudeSession" | "probeClaudeModels"> & {
     inheritShellPath?: () => Promise<void>
     llmProviderFile?: string
+    /** Defaults to `<data root>/allowed-hosts`. */
+    allowedHostsFile?: string
   }
   /** The built web client. Defaults to `dist/client`; tests point it at a fixture. */
   clientDistDir?: string
@@ -183,6 +202,20 @@ export async function startKannaServer(options: StartKannaServerOptions = {}) {
   const writeLlmProvider = (value: Parameters<typeof writeLlmProviderSnapshot>[0]) =>
     writeLlmProviderSnapshot(value, machine.llmProviderFile)
   const auth = options.password ? createAuthManager(options.password, { trustProxy: options.trustProxy ?? false }) : null
+  // The names this server answers to (request-guard.ts). The file is for a
+  // server nobody passes flags to: the one Kanna for Mac starts.
+  const allowedHostsFile = machine.allowedHostsFile ?? path.join(getDataRootDir(homedir()), "allowed-hosts")
+  const allowedHostsFileDisplay = machine.allowedHostsFile ?? `${getDataRootDirDisplay()}/allowed-hosts`
+  const hosts = createHostAllowlist({
+    bindHost: hostname,
+    // Asking macOS for the Bonjour name runs a command, so only when it counts.
+    machineNames: isLoopbackBind(hostname) ? [] : getMachineHostNames(),
+    extra: [
+      ...(options.allowedHosts ?? []),
+      ...parseAllowedHostsFile(await readFile(allowedHostsFile, "utf8").catch(() => "")),
+    ],
+  })
+  const logRefusal = createRefusalLog((message) => console.warn(`${LOG_PREFIX} ${message}`))
   const diagnostics = new PerformanceLog(options.dataDir ?? getDataDir(homedir()), undefined, options.update?.version)
   const store = new EventStore(options.dataDir, diagnostics)
   const diffStore = new DiffStore(store.dataDir)
@@ -293,10 +326,15 @@ export async function startKannaServer(options: StartKannaServerOptions = {}) {
   const codexManager = machine.codexManager ?? new CodexAppServerManager()
   // `kanna <tool>` in an agent's shell reaches its chat's tools here.
   const toolGateway = createKannaToolGateway({ isLive: (chatId) => Boolean(store.getChat(chatId)) })
+  // Last boot's live model lists, applied before the first snapshot goes out;
+  // the probes below refresh them.
+  const modelCache = new ProviderModelCache(path.join(store.dataDir, "provider-models.json"))
+  await modelCache.load()
   const agent = new AgentCoordinator({
     store,
     toolGateway,
     analytics,
+    modelCache,
     codexManager,
     getProviderDefaults: () => appSettings.getSnapshot().providerDefaults,
     cursorManager: machine.cursorManager,
@@ -304,6 +342,7 @@ export async function startKannaServer(options: StartKannaServerOptions = {}) {
     piManager: machine.piManager,
     startClaudeSession: machine.startClaudeSession,
     getIdleSessionTimeoutMinutes: () => appSettings.getSnapshot().idleSessionTimeoutMinutes,
+    probeClaudeModels: machine.probeClaudeModels,
     disablePreconfiguredMcp: () => appSettings.getSnapshot().disablePreconfiguredMcp === true,
     onStateChange: (chatId?: string, options?: { immediate?: boolean }) => {
       if (chatId) {
@@ -371,6 +410,9 @@ export async function startKannaServer(options: StartKannaServerOptions = {}) {
       // A fresh sign-in unlocks usage limits (claude/codex empty-state cards
       // flip from auth → usage) and the live Cursor/Codex model catalogs.
       void usageLimits.refresh({ force: true }).catch(() => undefined)
+      if (service === "claude") {
+        void agent.probeClaudeModelCatalog()
+      }
       if (service === "cursor") {
         void agent.refreshCursorModelCatalog()
       }
@@ -418,11 +460,21 @@ export async function startKannaServer(options: StartKannaServerOptions = {}) {
     updateManager,
     providerAuth,
   })
-  // Overlay the account's live Cursor and Codex model lists on the static
-  // catalog (no-op when the CLI is missing or logged out); broadcasts on change.
+  // Overlay the account's live model lists on the cached or static catalog
+  // (no-op when the CLI is missing or logged out); broadcasts on change.
   void agent.refreshCursorModelCatalog()
   void agent.refreshCodexModelCatalog()
   void agent.refreshGrokModelCatalog()
+  // Claude's first probe waits for the login shell's PATH, which is where
+  // `claude` is found; startClaudeModelRefresh keeps it current after that.
+  const stopClaudeModelRefresh = agent.startClaudeModelRefresh({
+    intervalMs: CLAUDE_MODEL_REFRESH_INTERVAL_MS,
+    retryMs: CLAUDE_MODEL_RETRY_MS,
+    ready: shellPathReady,
+    log: process.env.KANNA_LOG_MODEL_REFRESH === "1"
+      ? (outcome) => console.log(`${LOG_PREFIX} [claude-models] refresh: ${outcome}`)
+      : undefined,
+  })
   // Seed the pi provider's model picker from saved fave models before the
   // first snapshots go out.
   void readLlmProvider()
@@ -592,6 +644,21 @@ export async function startKannaServer(options: StartKannaServerOptions = {}) {
             ? classifyCloudRequest(req, cloud.identity.proxySecret)
             : "local"
 
+          // Before any route, so a new one cannot be reached around it: the
+          // Host and Origin rules that keep a web page on another site, or
+          // one whose DNS name was pointed here, from driving this server.
+          const refusal = checkRequest(req, {
+            requestClass,
+            hosts,
+            appOrigin: cloud?.identity.appOrigin,
+            tunnelHostUnknown: options.tunnelHostUnknown,
+            trustProxy: options.trustProxy,
+          })
+          if (refusal) {
+            logRefusal(refusal, allowedHostsFileDisplay)
+            return withOriginAgentCluster(refusalResponse(refusal, url.pathname, allowedHostsFileDisplay))
+          }
+
           // The proxy answers /__cloud/* itself and never forwards it; the
           // machine 404s the prefix explicitly so the client can
           // feature-detect cloud mode (the SPA fallback would otherwise
@@ -658,7 +725,11 @@ export async function startKannaServer(options: StartKannaServerOptions = {}) {
                 return withOriginAgentCluster(auth.redirectToApp(req))
               }
               if (req.method === "POST") {
-                return withOriginAgentCluster(auth.handleLogin(req, "/"))
+                // Through a tunnel every request arrives from cloudflared on
+                // loopback, and the visitor's address is the one it reports.
+                const clientAddress = (options.trustProxy ? req.headers.get("cf-connecting-ip") : null)
+                  ?? serverInstance.requestIP(req)?.address
+                return withOriginAgentCluster(auth.handleLogin(req, "/", clientAddress))
               }
               return withOriginAgentCluster(new Response(null, { status: 405, headers: { Allow: "GET, POST" } }))
             }
@@ -888,6 +959,7 @@ export async function startKannaServer(options: StartKannaServerOptions = {}) {
     clearInterval(staleEmptyChatPruneInterval)
     clearInterval(staleChatAutoArchiveInterval)
     clearInterval(staleChatDeleteInterval)
+    stopClaudeModelRefresh()
     worktreeProbe.stop()
     projectIcons.stop()
     // Cancels every in-flight turn *and* marks its chat, so the next boot
@@ -915,6 +987,8 @@ export async function startKannaServer(options: StartKannaServerOptions = {}) {
     updateManager,
     analytics,
     stop: shutdown,
+    /** A share tunnel's public hostname, known only once the tunnel is up. */
+    allowHost: (name: string) => hosts.add(name),
     /** For the single-instance lock's status (instance-socket.ts), which the
      *  Mac app's quit dialog shows. */
     state: () => ({ runningChats: agent.activeTurns.size, cloud: Boolean(options.cloud ?? selfPairedCloud) }),
@@ -1067,9 +1141,7 @@ async function handleAttachmentContent(req: Request, url: URL, store: EventStore
   if (zipResponse) return zipResponse
 
   return new Response(file, {
-    headers: {
-      "Content-Type": inferAttachmentContentType(storedName, file.type),
-    },
+    headers: servedFileHeaders(inferAttachmentContentType(storedName, file.type)),
   })
 }
 
@@ -1182,26 +1254,33 @@ async function handleProjectFileContent(req: Request, url: URL, store: EventStor
     return Response.json({ error: "Invalid project file path" }, { status: 400 })
   }
 
-  const filePath = path.resolve(project.localPath, relativePath)
-  const projectRoot = path.resolve(project.localPath)
-  if (filePath !== projectRoot && !filePath.startsWith(`${projectRoot}${path.sep}`)) {
+  const requestedPath = path.resolve(project.localPath, relativePath)
+  const requestedRoot = path.resolve(project.localPath)
+  if (requestedPath !== requestedRoot && !requestedPath.startsWith(`${requestedRoot}${path.sep}`)) {
     return Response.json({ error: "Invalid project file path" }, { status: 400 })
   }
 
-  const file = Bun.file(filePath)
+  // Again on the real paths: a symlink in a cloned repo can point anywhere
+  // on the machine, and this route answers for the project only. Both sides
+  // are resolved, so a project that is itself reached through a link (/tmp
+  // on macOS) still matches.
+  let filePath: string
   try {
-    const info = await stat(filePath)
-    if (!info.isFile()) {
+    const projectRoot = await realpath(requestedRoot)
+    filePath = await realpath(requestedPath)
+    if (filePath !== projectRoot && !filePath.startsWith(`${projectRoot}${path.sep}`)) {
+      return Response.json({ error: "Invalid project file path" }, { status: 400 })
+    }
+    if (!(await stat(filePath)).isFile()) {
       return Response.json({ error: "File not found" }, { status: 404 })
     }
   } catch {
     return Response.json({ error: "File not found" }, { status: 404 })
   }
+  const file = Bun.file(filePath)
 
   return new Response(file, {
-    headers: {
-      "Content-Type": inferProjectFileContentType(relativePath, file.type),
-    },
+    headers: servedFileHeaders(inferProjectFileContentType(relativePath, file.type)),
   })
 }
 

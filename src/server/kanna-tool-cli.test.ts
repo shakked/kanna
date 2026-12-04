@@ -8,6 +8,7 @@ import { createKannaMcpServer } from "./kanna-mcp"
 import { parseToolArgs, resolveToolName, runKannaToolCli, toolHelp } from "./kanna-tool-cli"
 import { createKannaToolGateway, KANNA_CHAT_ID_ENV, KANNA_TOOLS_AUTH_ENV, KANNA_TOOLS_URL_ENV, type KannaToolGateway } from "./kanna-tool-gateway"
 import { KANNA_TOOL_NAMES, KannaToolRuntime, kannaToolSpecs } from "./kanna-tools"
+import { DELIVERY_REQUIRED } from "./kanna-orchestration-tools"
 import type { ChatOrchestrator } from "./orchestrator"
 
 type Spec = Parameters<typeof toolHelp>[0]
@@ -118,7 +119,7 @@ test("--help is the tool's description and each parameter, from its schema", asy
   expect(help).toContain("  --message <string>  required\n      The chat's first message.")
   expect(help).toContain("  --delegator <boolean>  required\n")
   expect(help).toContain("  --subchat <boolean>\n      Default true")
-  expect(toolHelp(spec("send_message"))).toContain("  --delivery <queue|steer>\n")
+  expect(toolHelp(spec("send_message"))).toContain("  --delivery <queue|steer>  required\n      Required. queue waits")
   expect(toolHelp(spec("read_chat"))).toContain("  --kinds <JSON array>\n")
   expect(toolHelp(spec("request_secrets"))).toContain("Each item: { key: string, label?: string, description?: string, secret?: boolean, optional?: boolean }")
   expect(toolHelp(spec("get_context"))).toContain("Parameters: none")
@@ -183,6 +184,15 @@ describe("calls through the gateway", () => {
     expect(result.stderr).toStartWith("kanna read_chat: ")
   })
 
+  test("send_message without --delivery is refused, naming the two choices", async () => {
+    const { env } = setup()
+    const result = await cli(["send_message", "--chatId", "chat-2", "--message", "and the tests", "--title", "Write docs"], { env: env("chat-1") })
+    expect(result.code).toBe(1)
+    expect(result.stdout).toBe("")
+    expect(result.stderr).toStartWith("kanna send_message: ")
+    expect(result.stderr).toContain(DELIVERY_REQUIRED)
+  })
+
   test("no credential, a wrong one, another chat's, or a deleted chat's is refused", async () => {
     const { env, live } = setup()
     const good = env("chat-1")
@@ -230,7 +240,7 @@ describe("calls through the gateway", () => {
         answer = resolve
       }),
     })
-    const call = cli(["request_secrets", "--reason", "Deploy", "--fields", '[{"key":"FLY_API_TOKEN"}]'], { env: env("chat-1") })
+    const call = cli(["request_secrets", "--title", "Fly deploy token", "--reason", "Deploy", "--fields", '[{"key":"FLY_API_TOKEN"}]'], { env: env("chat-1") })
     const deadline = Date.now() + 5_000
     while (!asked && Date.now() < deadline) await Bun.sleep(10)
     expect(asked).toBe(true)

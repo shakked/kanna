@@ -95,15 +95,15 @@ describe("parsers", () => {
   test("parseClaudeAuthStatus parses the JSON payload", () => {
     expect(parseClaudeAuthStatus('{\n  "loggedIn": false,\n  "authMethod": "none",\n  "apiProvider": "firstParty"\n}'))
       .toEqual({ loggedIn: false, account: null })
-    expect(parseClaudeAuthStatus('{"loggedIn": true, "email": "jake@example.com"}'))
-      .toEqual({ loggedIn: true, account: "jake@example.com" })
+    expect(parseClaudeAuthStatus('{"loggedIn": true, "email": "user@example.com"}'))
+      .toEqual({ loggedIn: true, account: "user@example.com" })
     expect(parseClaudeAuthStatus("garbage")).toBeNull()
   })
 
   test("parseCursorStatus", () => {
     expect(parseCursorStatus("Not logged in\n")).toEqual({ loggedIn: false, account: null })
-    expect(parseCursorStatus("Logged in as jake@example.com\nEndpoint: api2.cursor.sh"))
-      .toEqual({ loggedIn: true, account: "jake@example.com" })
+    expect(parseCursorStatus("Logged in as user@example.com\nEndpoint: api2.cursor.sh"))
+      .toEqual({ loggedIn: true, account: "user@example.com" })
   })
 
   test("parseGhUserIdentity builds the noreply commit address", () => {
@@ -133,7 +133,7 @@ describe("parsers", () => {
   })
 
   test("parseGhAccount", () => {
-    expect(parseGhAccount("github.com\n  ✓ Logged in to github.com account jakemny (keyring)")).toBe("jakemny")
+    expect(parseGhAccount("github.com\n  ✓ Logged in to github.com account octocat (keyring)")).toBe("octocat")
   })
 
   test("pkceChallengeS256 is the base64url sha256 of the verifier", () => {
@@ -333,15 +333,15 @@ describe("ProviderAuthManager probing", () => {
       exec: (argv) => {
         const joined = argv.join(" ")
         if (joined.includes("auth status --json")) {
-          return { code: 0, stdout: '{"loggedIn": true, "email": "jake@example.com"}', stderr: "" }
+          return { code: 0, stdout: '{"loggedIn": true, "email": "user@example.com"}', stderr: "" }
         }
         if (joined.includes("login status")) return { code: 0, stdout: "Logged in using ChatGPT", stderr: "" }
-        if (joined.includes("cursor-agent status")) return { code: 0, stdout: "Logged in as jake@x.com", stderr: "" }
+        if (joined.includes("cursor-agent status")) return { code: 0, stdout: "Logged in as user@x.com", stderr: "" }
         if (argv[0].includes("grok") && argv.includes("models")) {
           return { code: 0, stdout: "You are logged in with grok.com.\nDefault model: grok-4.6\n", stderr: "" }
         }
         if (joined.includes("auth status")) {
-          return { code: 0, stdout: "✓ Logged in to github.com account jakemny (keyring)", stderr: "" }
+          return { code: 0, stdout: "✓ Logged in to github.com account octocat (keyring)", stderr: "" }
         }
         return signedOutExec(argv)
       },
@@ -349,11 +349,11 @@ describe("ProviderAuthManager probing", () => {
     })
     await harness.manager.refresh({ force: true })
     const byService = new Map(harness.manager.getSnapshot().services.map((s) => [s.service, s]))
-    expect(byService.get("claude")).toMatchObject({ authStatus: "signed_in", account: "jake@example.com" })
+    expect(byService.get("claude")).toMatchObject({ authStatus: "signed_in", account: "user@example.com" })
     expect(byService.get("codex")).toMatchObject({ authStatus: "signed_in", account: "ChatGPT" })
-    expect(byService.get("cursor")).toMatchObject({ authStatus: "signed_in", account: "jake@x.com" })
+    expect(byService.get("cursor")).toMatchObject({ authStatus: "signed_in", account: "user@x.com" })
     expect(byService.get("grok")).toMatchObject({ authStatus: "signed_in", account: "grok.com" })
-    expect(byService.get("gh")).toMatchObject({ authStatus: "signed_in", account: "jakemny" })
+    expect(byService.get("gh")).toMatchObject({ authStatus: "signed_in", account: "octocat" })
     expect(byService.get("openrouter")).toMatchObject({ authStatus: "signed_in" })
   })
 
@@ -388,7 +388,7 @@ describe("ProviderAuthManager probing", () => {
       claudeMinimumVersion: "2.1.277",
       exec: (argv) => {
         if (argv[0].includes("claude") && argv.join(" ").includes("auth status --json")) {
-          return { code: 0, stdout: JSON.stringify({ loggedIn: true, email: "jake@example.com" }), stderr: "" }
+          return { code: 0, stdout: JSON.stringify({ loggedIn: true, email: "user@example.com" }), stderr: "" }
         }
         return signedOutExec(argv)
       },
@@ -466,7 +466,7 @@ describe("gh device login flow", () => {
           return { code: 0, stdout: "", stderr: "" }
         }
         if (joined.includes("auth status") && signedIn) {
-          return { code: 0, stdout: "Logged in to github.com account jakemny (keyring)", stderr: "" }
+          return { code: 0, stdout: "Logged in to github.com account octocat (keyring)", stderr: "" }
         }
         return signedOutExec(argv)
       },
@@ -748,7 +748,7 @@ describe("cursor login flow", () => {
       exec: (argv) => {
         if (argv.join(" ").includes("cursor-agent status") || (argv[0].includes("cursor-agent") && argv[1] === "status")) {
           return cursorSignedIn
-            ? { code: 0, stdout: "Logged in as jake@x.com", stderr: "" }
+            ? { code: 0, stdout: "Logged in as user@x.com", stderr: "" }
             : { code: 0, stdout: "Not logged in", stderr: "" }
         }
         return signedOutExec(argv)
@@ -784,7 +784,7 @@ describe("claude login flow", () => {
       exec: (argv) => {
         if (argv.join(" ").includes("auth status --json")) {
           return claudeSignedIn
-            ? { code: 0, stdout: '{"loggedIn": true, "email": "jake@example.com"}', stderr: "" }
+            ? { code: 0, stdout: '{"loggedIn": true, "email": "user@example.com"}', stderr: "" }
             : { code: 0, stdout: '{"loggedIn": false}', stderr: "" }
         }
         return signedOutExec(argv)
@@ -845,6 +845,33 @@ describe("flow lifecycle", () => {
     await tick()
     expect(first.killed).toBe(true)
     expect(second.killed).toBe(false)
+  })
+
+  test("antigravity: signed in when `agy models` lists, signed out when it asks for a sign-in", async () => {
+    const exec = (signedIn: boolean) => (argv: string[]) => {
+      if (!argv[0]!.endsWith("/agy")) return signedOutExec(argv)
+      if (argv[1] === "--version") return { code: 0, stdout: "1.5.23\n", stderr: "" }
+      return signedIn
+        ? { code: 0, stdout: "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n", stderr: "" }
+        : { code: 1, stdout: "Fetching available models...\n", stderr: "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\n" }
+    }
+    const antigravity = async (signedIn: boolean) => {
+      const harness = createHarness({ paths: { agy: "/home/user/.local/bin/agy" }, exec: exec(signedIn) })
+      await harness.manager.refresh({ force: true })
+      return { harness, service: harness.manager.getSnapshot().services.find((s) => s.service === "antigravity")! }
+    }
+
+    expect((await antigravity(true)).service).toMatchObject({ installed: true, version: "1.5.23", authStatus: "signed_in" })
+    const signedOut = await antigravity(false)
+    expect(signedOut.service).toMatchObject({ installed: true, version: "1.5.23", authStatus: "signed_out" })
+
+    // Kanna does not drive this sign-in: the card says where to do it.
+    signedOut.harness.manager.startLogin("antigravity")
+    await Promise.resolve()
+    expect(signedOut.harness.manager.getSnapshot().services.find((s) => s.service === "antigravity")!.login).toMatchObject({
+      phase: "error",
+      hint: expect.stringContaining("`agy`"),
+    })
   })
 
   test("startLogin throws when the CLI is missing", async () => {

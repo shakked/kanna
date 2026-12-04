@@ -6,7 +6,7 @@ import path from "node:path"
 
 import { checkSessionArtifact } from "./session-artifacts"
 
-const CWD = "/Users/jake/Projects/kanna"
+const CWD = "/Users/me/Projects/kanna"
 
 describe("checkSessionArtifact", () => {
   const tempDirs: string[] = []
@@ -86,5 +86,15 @@ describe("checkSessionArtifact", () => {
 
     expect(checkSessionArtifact("grok", { cwd: CWD, sessionToken: "session-xyz", home })).toBe("present")
     expect(checkSessionArtifact("grok", { cwd: CWD, sessionToken: "other", home })).toBe("missing")
+  })
+
+  test("antigravity: one database per conversation, in no project folder", async () => {
+    const home = await makeHome()
+    const dir = path.join(home, ".gemini", "antigravity-cli", "conversations")
+    await mkdir(dir, { recursive: true })
+    await writeFile(path.join(dir, "conv-1.db"), "")
+
+    expect(checkSessionArtifact("antigravity", { cwd: CWD, sessionToken: "conv-1", home })).toBe("present")
+    expect(checkSessionArtifact("antigravity", { cwd: CWD, sessionToken: "conv-2", home })).toBe("missing")
   })
 })

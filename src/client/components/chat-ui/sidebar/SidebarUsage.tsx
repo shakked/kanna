@@ -14,6 +14,7 @@ const USAGE_TITLES: Record<AgentProvider, string> = {
   codex: "Codex",
   cursor: "Cursor",
   grok: "Grok",
+  antigravity: "Antigravity",
   pi: "Pi",
 }
 

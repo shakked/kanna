@@ -9,6 +9,7 @@ import { createChatCommands } from "./chat-commands"
 import { EventStore } from "./event-store"
 import type { HarnessEvent, HarnessTurn } from "./harness-types"
 import { KannaToolRuntime } from "./kanna-tools"
+import { DELIVERY_REQUIRED } from "./kanna-orchestration-tools"
 import { buildKannaSystemInstructions } from "./harness-instructions"
 import { buildKannaAgentId } from "./attribution"
 import { ChatOrchestrator, MAX_CHAT_DEPTH, MAX_LIVE_CHATS } from "./orchestrator"
@@ -767,6 +768,29 @@ describe("messages between chats", () => {
     await orchestrator.updateQueuedMessage({ chatId: other, queuedMessageId: queued.queuedMessageId!, action: "remove" })
     expect(store.getQueuedMessages(other)).toHaveLength(0)
   })
+
+  test("the send_message tool makes the agent choose queue or steer, and does either", async () => {
+    const { orchestrator, codex, store, userChat } = await setup()
+    const root = await userChat()
+    const other = await userChat("something else")
+    const runtime = new KannaToolRuntime({ chatId: root, cwd: "/tmp", emit: async () => {}, requestInput: async () => ({}), orchestration: orchestrator })
+    const title = store.getChat(other)!.title
+    try {
+      const missing = await runtime.execute("send_message", { chatId: other, message: "later", title })
+      expect(missing).toMatchObject({ isError: true, content: [{ text: expect.stringContaining(DELIVERY_REQUIRED) }] })
+      expect(store.getQueuedMessages(other)).toHaveLength(0)
+
+      const queued = await runtime.execute("send_message", { chatId: other, message: "later", title, delivery: "queue" })
+      expect(queued.isError).toBeUndefined()
+      expect(store.getQueuedMessages(other)).toHaveLength(1)
+      expect(codex.turnsFor(other)).toHaveLength(1)
+
+      const steered = await runtime.execute("send_message", { chatId: other, message: "stop, wrong branch", title, delivery: "steer" })
+      expect(JSON.parse(steered.content[0]!.text)).toMatchObject({ started: true })
+      await until(() => codex.turnsFor(other).length === 2)
+      expect(codex.turn(other).content).toContain("stop, wrong branch")
+    } finally { runtime.abort() }
+  })
 })
 
 describe("reading and updating", () => {
@@ -1092,6 +1116,160 @@ describe("schedules", () => {
     setClock(120 * 60_000)
     await orchestrator.runDueSchedules()
     expect(store.getSchedule(schedule.scheduleId)).toMatchObject({ runCount: 1, lastRunChatId: created })
+  })
+
+  test("a schedule's run in a sub-chat reports to its parent, which it wakes but does not keep waiting", async () => {
+    const { orchestrator, codex, store, agent, userChat, setClock } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "set up the sweep", title: "Sweep" })
+    codex.finish(child.chatId, "Ready.")
+    codex.finish(root, "Handed off.")
+    await until(() => codex.turnsFor(root).length === 2, "the first report's turn")
+    codex.finish(root, "Noted.")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "completed", "the parent to come to rest")
+
+    setClock(0)
+    const schedule = await orchestrator.setSchedule(root, { chatId: child.chatId, message: "sweep now", everyMinutes: 5, name: "Five-minute sweep" })
+    setClock(5 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the scheduled turn")
+    expect(store.getChat(child.chatId)).toMatchObject({ reportOwed: true, reportScheduleId: schedule.scheduleId })
+    expect(codex.turn(child.chatId).content).toContain(`Your final reply is sent to the Kanna chat "do the thing" (chat id ${root})`)
+    // The run is the sub-chat's own errand, so the parent is not waiting on it.
+    expect(orchestrator.readChat({ chatId: root }).chat.status).toBe("completed")
+    expect(agent.getChatStatuses().has(root)).toBe(false)
+    // Owed across a restart, still as a scheduled run's.
+    const reopened = new EventStore(store.dataDir)
+    await reopened.initialize()
+    expect(reopened.getChat(child.chatId)).toMatchObject({ reportOwed: true, reportScheduleId: schedule.scheduleId })
+
+    codex.finish(child.chatId, "Swept: nothing new.")
+    await until(() => codex.turnsFor(root).length === 3, "the scheduled run's report to wake the parent")
+    const report = codex.turn(root).content
+    expect(report).toContain("Sub-chat completed: [Sweep]")
+    expect(report).toContain('The schedule "Five-minute sweep"')
+    expect(report).toContain("Swept: nothing new.")
+    expect(store.getChat(child.chatId)).not.toHaveProperty("reportOwed")
+    expect(store.getChat(child.chatId)).not.toHaveProperty("reportScheduleId")
+  })
+
+  test("the parent's own message during a scheduled run makes the report one it waits on", async () => {
+    const { orchestrator, codex, store, userChat, setClock } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "set up the sweep" })
+    codex.finish(child.chatId, "Ready.")
+    codex.finish(root, "Handed off.")
+    await until(() => codex.turnsFor(root).length === 2, "the first report's turn")
+    codex.finish(root, "Noted.")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "completed", "the parent to come to rest")
+
+    setClock(0)
+    const schedule = await orchestrator.setSchedule(root, { chatId: child.chatId, message: "sweep now", everyMinutes: 5 })
+    setClock(5 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the scheduled turn")
+    expect(store.getChat(child.chatId)?.reportScheduleId).toBe(schedule.scheduleId)
+    await orchestrator.sendMessage(root, { chatId: child.chatId, message: "also check the logs" })
+    expect(store.getChat(child.chatId)).toMatchObject({ reportOwed: true })
+    expect(store.getChat(child.chatId)).not.toHaveProperty("reportScheduleId")
+  })
+
+  test("a frequent schedule's run is left out while the parent has a report from that chat unread", async () => {
+    const { orchestrator, codex, store, userChat, setClock } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "set up the sweep" })
+    codex.finish(child.chatId, "Ready.")
+    codex.finish(root, "Handed off.")
+    // The parent is busy in the turn that report started, and stays busy.
+    await until(() => codex.turnsFor(root).length === 2, "the first report's turn")
+
+    setClock(0)
+    await orchestrator.setSchedule(root, { chatId: child.chatId, message: "sweep now", everyMinutes: 5 })
+    setClock(5 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the first run")
+    codex.finish(child.chatId, "Run one.")
+    await until(() => store.getQueuedMessages(root).length === 1, "the first run's report to wait in the parent's queue")
+
+    setClock(10 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(child.chatId).length === 3, "the second run")
+    codex.finish(child.chatId, "Run two.")
+    await until(() => !store.getChat(child.chatId)?.reportOwed, "the second run's account to close")
+    await Bun.sleep(20)
+    expect(store.getQueuedMessages(root)).toHaveLength(1)
+    const waiting = store.getQueuedMessages(root)[0]!.content
+    expect(waiting).toContain("Run one.")
+    expect(waiting).not.toContain("Run two.")
+
+    // Once the parent has read it, the next run reports again.
+    codex.finish(root, "Noted.")
+    await until(() => codex.turnsFor(root).length === 3, "the parent to read the waiting report")
+    codex.finish(root, "Noted again.")
+    setClock(15 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(child.chatId).length === 4, "the third run")
+    codex.finish(child.chatId, "Run three.")
+    await until(() => codex.turnsFor(root).length === 4, "the third run's report")
+    expect(codex.turn(root).content).toContain("Run three.")
+  })
+
+  test("a schedule's run reports nothing in a chat with no parent, or one whose parent is put away", async () => {
+    const { orchestrator, codex, store, commands, userChat, setClock } = await setup()
+    const root = await userChat()
+    const lone = await userChat("on its own")
+    const child = await orchestrator.createChat(root, { message: "set up the sweep" })
+    codex.finish(child.chatId, "Ready.")
+    codex.finish(lone, "ok")
+    codex.finish(root, "Handed off.")
+    await until(() => codex.turnsFor(root).length === 2, "the first report's turn")
+    codex.finish(root, "Noted.")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "completed", "the parent to come to rest")
+
+    setClock(0)
+    await orchestrator.setSchedule(lone, { message: "sweep now", newChat: false, inMinutes: 5 })
+    await orchestrator.setSchedule(root, { chatId: child.chatId, message: "sweep now", inMinutes: 5 })
+    await commands.archive(root)
+    setClock(5 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(lone).length === 2 && codex.turnsFor(child.chatId).length === 2, "both runs")
+    expect(store.getChat(lone)).not.toHaveProperty("reportOwed")
+    expect(store.getChat(child.chatId)).not.toHaveProperty("reportOwed")
+    codex.finish(lone, "Swept.")
+    codex.finish(child.chatId, "Swept too.")
+    await Bun.sleep(30)
+    expect(codex.turnsFor(root)).toHaveLength(2)
+    expect(store.getQueuedMessages(root)).toHaveLength(0)
+  })
+
+  test("a sub-chat's chat-per-run schedule makes listed sub-chats of its own, which report to it", async () => {
+    const { orchestrator, codex, store, userChat, setClock } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "run the nightly triage", title: "Triage lead" })
+    setClock(0)
+    const schedule = await orchestrator.setSchedule(child.chatId, { name: "Nightly triage", message: "triage new issues", newChat: true, delegator: false, everyMinutes: 60 })
+    // A top-level chat's runs are the user's own chats, as before.
+    const topLevel = await orchestrator.setSchedule(root, { name: "Top-level sweep", message: "sweep", newChat: true, delegator: false, everyMinutes: 60 })
+    codex.finish(child.chatId, "Scheduled.")
+    codex.finish(root, "Handed off.")
+    await until(() => codex.turnsFor(root).length === 2, "the child's report")
+    codex.finish(root, "Noted.")
+
+    setClock(60 * 60_000)
+    await orchestrator.runDueSchedules()
+    const run = store.getSchedule(schedule.scheduleId)!.lastRunChatId!
+    const own = store.getSchedule(topLevel.scheduleId)!.lastRunChatId!
+    expect(store.getChat(run)).toMatchObject({ parentChatId: child.chatId, createdByChatId: child.chatId, reportOwed: true, reportScheduleId: schedule.scheduleId })
+    expect(store.getChat(run)).not.toHaveProperty("hidden")
+    expect(store.getChat(own)).not.toHaveProperty("parentChatId")
+    expect(store.getChat(own)).not.toHaveProperty("reportOwed")
+    // The sub-chat that set it is not kept waiting on the run.
+    await until(() => orchestrator.readChat({ chatId: child.chatId }).chat.status === "completed", "the sub-chat to be at rest")
+
+    codex.finish(run, "Three new issues, all labelled.")
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the run's report to wake the sub-chat")
+    expect(codex.turn(child.chatId).content).toContain("Three new issues, all labelled.")
+    expect(codex.turn(child.chatId).content).toContain('The schedule "Nightly triage"')
   })
 
   test("a new schedule must say where its runs go, and a change keeps or switches that", async () => {
@@ -2417,11 +2595,11 @@ describe("adopting", () => {
       requestInput: async () => ({}),
       orchestration: orchestrator,
     })
-    const refused = await runtime.execute("send_message", { chatId: other, message: "rebase", adopted: true })
+    const refused = await runtime.execute("send_message", { chatId: other, message: "rebase", delivery: "queue", adopted: true })
     expect(refused.isError).toBe(true)
     expect(store.getChat(other)).not.toHaveProperty("parentChatId")
 
-    const sent = await runtime.execute("send_message", { chatId: other, message: "rebase", adopt: true, title: store.getChat(other)!.title })
+    const sent = await runtime.execute("send_message", { chatId: other, message: "rebase", delivery: "queue", adopt: true, title: store.getChat(other)!.title })
     expect(JSON.parse(sent.content[0]!.text)).toMatchObject({ chatId: other, parentChatId: root, adopted: true })
     expect(store.getChat(other)).toMatchObject({ parentChatId: root, adopted: true, reportOwed: true })
   })
@@ -2635,9 +2813,9 @@ describe("sidebar visibility", () => {
     const source = await forkable(context)
     const forked = await call("fork_chat", { chatId: source, message: "go on", title: "Go on", showInSidebar: true })
     expect(store.getChat(forked.chatId)).not.toHaveProperty("hidden")
-    await call("send_message", { chatId: created.chatId, message: "more", title: "Audit", showInSidebar: false })
+    await call("send_message", { chatId: created.chatId, message: "more", title: "Audit", delivery: "queue", showInSidebar: false })
     expect(store.getChat(created.chatId)?.hidden).toBe(true)
-    expect(await call("send_message", { chatId: source, message: "hi", title: "x", showInSidebar: true })).toMatchObject({ error: expect.stringContaining("adopt") })
+    expect(await call("send_message", { chatId: source, message: "hi", title: "x", delivery: "queue", showInSidebar: true })).toMatchObject({ error: expect.stringContaining("adopt") })
     runtime.abort()
   })
 })

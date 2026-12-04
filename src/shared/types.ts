@@ -5,7 +5,7 @@ export type { TerminalPreset }
 export const STORE_VERSION = 2 as const
 export const PROTOCOL_VERSION = 1 as const
 
-export type AgentProvider = "claude" | "codex" | "cursor" | "grok" | "pi"
+export type AgentProvider = "claude" | "codex" | "cursor" | "grok" | "antigravity" | "pi"
 export type LlmProviderKind = "openai" | "openrouter" | "custom"
 export type AppThemePreference = "light" | "dark" | "system"
 export type ChatSoundPreference = "never" | "unfocused" | "always"
@@ -84,17 +84,18 @@ export interface InstalledSkillsSnapshot {
 /**
  * A skill found in one of the user-level ("global") skill roots, attributed to
  * the harnesses that read that root:
- *   ~/.agents/skills — codex, cursor, grok, pi
+ *   ~/.agents/skills — codex, cursor, grok, antigravity, pi
  *   ~/.claude/skills — claude
  *   ~/.cursor/skills — cursor
  *   ~/.grok/skills   — grok
+ *   ~/.gemini/config/skills — antigravity
  *   ~/.codex/skills  — codex (deprecated root, still scanned by codex)
  * The same name in multiple roots merges into one entry with the provider union.
  */
 export interface GlobalSkillSummary {
   name: string
   description: string
-  /** Harnesses that can invoke this skill (ordered claude, codex, cursor, grok, pi). */
+  /** Harnesses that can invoke this skill (ordered claude, codex, cursor, grok, antigravity, pi). */
   providers: AgentProvider[]
   /** Absolute SKILL.md paths where the skill was found (one per root). */
   paths: string[]
@@ -113,6 +114,7 @@ export interface GlobalSkillsSnapshot {
  *   - codex:  agent skills (skills/list)
  *   - cursor: SKILL.md dirs scanned from disk (no enumeration protocol)
  *   - grok:   grok inspect --json, falling back to ~/.grok/skills + .agents
+ *   - antigravity: the commands its last session announced, falling back to .agents
  *   - pi:     prompt templates + skills from the resource loader
  */
 export type HarnessSkillSource = "builtin" | "command" | "skill" | "plugin" | "extension"
@@ -248,8 +250,10 @@ export interface ChatSchedule {
   createdByChatId?: string
   /**
    * Set when a sub-chat scheduled this for itself in a turn its parent was
-   * owed a report for. The run is more of the same work, so the turn it
-   * starts is reported to the parent too.
+   * owed a report for. Every run in a sub-chat is reported to its parent;
+   * this one is more of the work the parent asked for, so the parent waits
+   * on it as on the rest of that work. Another schedule's run only wakes
+   * the parent (`ChatRecord.reportScheduleId` on the server).
    */
   reportsToParent?: true
   /** Null once nothing is left to run: a one-shot that fired, or `maxRuns` reached. */
@@ -364,8 +368,19 @@ export const GROK_REASONING_OPTIONS = [
   { id: "high", label: "High" },
 ] as const satisfies readonly ProviderEffortOption[]
 
+// Static fallback. Each Antigravity model has its own thinking levels, read
+// from `agy models` at runtime (applyAntigravityModels), so like Codex any
+// non-empty string is a valid effort and the model's own list decides.
+export const ANTIGRAVITY_REASONING_OPTIONS = [
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "xhigh", label: "Extra High" },
+] as const satisfies readonly ProviderEffortOption[]
+
 export type PiReasoningEffort = (typeof PI_REASONING_OPTIONS)[number]["id"]
 export type GrokReasoningEffort = (typeof GROK_REASONING_OPTIONS)[number]["id"]
+export type AntigravityReasoningEffort = "low" | "medium" | "high" | "xhigh" | (string & {})
 
 export type ClaudeReasoningEffort = (typeof CLAUDE_REASONING_OPTIONS)[number]["id"]
 export type ServiceTier = "fast"
@@ -392,11 +407,16 @@ export interface GrokModelOptions {
   reasoningEffort: GrokReasoningEffort
 }
 
+export interface AntigravityModelOptions {
+  reasoningEffort: AntigravityReasoningEffort
+}
+
 export interface ProviderModelOptionsByProvider {
   claude: ClaudeModelOptions
   codex: CodexModelOptions
   cursor: CursorModelOptions
   grok: GrokModelOptions
+  antigravity: AntigravityModelOptions
   pi: PiModelOptions
 }
 
@@ -449,6 +469,7 @@ export type ChatProviderPreferences = {
   codex: ProviderPreference<CodexModelOptions>
   cursor: ProviderPreference<CursorModelOptions>
   grok: ProviderPreference<GrokModelOptions>
+  antigravity: ProviderPreference<AntigravityModelOptions>
   pi: ProviderPreference<PiModelOptions>
 }
 
@@ -472,6 +493,7 @@ export const DEFAULT_CURSOR_MODEL_OPTIONS = {
 
 export const DEFAULT_PI_MODEL = "~anthropic/claude-fable-latest"
 export const DEFAULT_GROK_MODEL = "grok-4.6"
+export const DEFAULT_ANTIGRAVITY_MODEL = "gemini-4-neon"
 
 export const DEFAULT_PI_MODEL_OPTIONS = {
   reasoningEffort: "medium",
@@ -480,6 +502,10 @@ export const DEFAULT_PI_MODEL_OPTIONS = {
 export const DEFAULT_GROK_MODEL_OPTIONS = {
   reasoningEffort: "high",
 } as const satisfies GrokModelOptions
+
+export const DEFAULT_ANTIGRAVITY_MODEL_OPTIONS = {
+  reasoningEffort: "high",
+} as const satisfies AntigravityModelOptions
 
 export function isClaudeReasoningEffort(value: unknown): value is ClaudeReasoningEffort {
   return CLAUDE_REASONING_OPTIONS.some((option) => option.id === value)
@@ -502,6 +528,12 @@ export function normalizeGrokReasoningEffort(effort?: unknown): GrokReasoningEff
 }
 
 export function normalizeGrokModelId(modelId?: unknown, fallbackModelId = DEFAULT_GROK_MODEL): string {
+  const trimmed = typeof modelId === "string" ? modelId.trim() : ""
+  return trimmed || fallbackModelId
+}
+
+// The real list comes from `agy models` at runtime, so unknown ids pass through.
+export function normalizeAntigravityModelId(modelId?: unknown, fallbackModelId = DEFAULT_ANTIGRAVITY_MODEL): string {
   const trimmed = typeof modelId === "string" ? modelId.trim() : ""
   return trimmed || fallbackModelId
 }
@@ -817,6 +849,46 @@ export const PROVIDERS: ProviderCatalogEntry[] = [
     efforts: [...GROK_REASONING_OPTIONS],
   },
   {
+    id: "antigravity",
+    label: "Antigravity",
+    defaultModel: DEFAULT_ANTIGRAVITY_MODEL,
+    defaultEffort: "high",
+    supportsPlanMode: true,
+    supportsAutoPlanMode: false,
+    // Static fallback: the real list, and each model's thinking levels, come
+    // from `agy models` at runtime (applyAntigravityModels in
+    // provider-catalog). The ids are models without a level; the level is the
+    // effort, and the two are joined again when a turn starts
+    // (resolveAntigravityWireModel). Every model reports a 1M window.
+    models: [
+      {
+        id: "gemini-4-neon",
+        label: "Gemini 4 Neon",
+        supportsEffort: true,
+        supportedReasoningEfforts: [...ANTIGRAVITY_REASONING_OPTIONS],
+        defaultReasoningEffort: "high",
+        contextWindowTokens: 1_048_576,
+      },
+      {
+        id: "gemini-4-carbon",
+        label: "Gemini 4 Carbon",
+        supportsEffort: true,
+        supportedReasoningEfforts: ANTIGRAVITY_REASONING_OPTIONS.filter((option) => option.id !== "xhigh"),
+        defaultReasoningEffort: "medium",
+        contextWindowTokens: 1_048_576,
+      },
+      {
+        id: "gemini-4-hydrogen",
+        label: "Gemini 4 Hydrogen",
+        supportsEffort: true,
+        supportedReasoningEfforts: [...ANTIGRAVITY_REASONING_OPTIONS],
+        defaultReasoningEffort: "high",
+        contextWindowTokens: 1_048_576,
+      },
+    ],
+    efforts: [...ANTIGRAVITY_REASONING_OPTIONS],
+  },
+  {
     // Pi (badlogic's pi-coding-agent) runs in-process against the Model
     // Registry. The catalog is DEFAULT_PI_FAVE_MODELS until the user edits
     // their Default Models — any registry model id remains valid (see
@@ -872,6 +944,9 @@ export function normalizeProviderModelId(
   }
   if (provider === "grok") {
     return normalizeGrokModelId(modelId, fallbackModelId ?? getProviderCatalog(provider).defaultModel)
+  }
+  if (provider === "antigravity") {
+    return normalizeAntigravityModelId(modelId, fallbackModelId ?? getProviderCatalog(provider).defaultModel)
   }
   const match = getProviderModelMatch(provider, modelId)
   if (match) return match.id
@@ -970,6 +1045,35 @@ export function normalizeCodexReasoningEffort(
     if (!nearest || distance < nearest.distance) nearest = { id: option.id, distance }
   }
   return nearest?.id ?? fallback
+}
+
+/**
+ * The thinking levels an Antigravity model offers. `models` is the live list
+ * when the caller has one; the static list is the cold-start fallback. A model
+ * neither lists gets the shared set, and one listed with none (the
+ * orchestrators) has no effort control at all.
+ */
+export function getAntigravityReasoningOptions(
+  modelId: string,
+  models?: ReadonlyArray<ProviderModelOption>,
+): readonly ProviderEffortOption[] {
+  const model = (models ?? getProviderCatalog("antigravity").models).find((candidate) => candidate.id === modelId)
+  if (!model) return ANTIGRAVITY_REASONING_OPTIONS
+  return model.supportedReasoningEfforts ?? []
+}
+
+/** Clamp an effort to what the model offers: the model's default when it lacks the one asked for. */
+export function normalizeAntigravityReasoningEffort(
+  modelId: string,
+  effort?: unknown,
+  models?: ReadonlyArray<ProviderModelOption>,
+): AntigravityReasoningEffort {
+  const model = (models ?? getProviderCatalog("antigravity").models).find((candidate) => candidate.id === modelId)
+  const supported = getAntigravityReasoningOptions(modelId, models)
+  if (typeof effort === "string" && supported.some((option) => option.id === effort)) return effort
+  // An unlisted model keeps the effort as given; the CLI's own list decides when the turn starts.
+  if (!model && typeof effort === "string" && effort.trim()) return effort
+  return model?.defaultReasoningEffort ?? supported[0]?.id ?? DEFAULT_ANTIGRAVITY_MODEL_OPTIONS.reasoningEffort
 }
 
 export function supportsClaudeMaxReasoningEffort(modelId: string): boolean {
@@ -1570,6 +1674,9 @@ export interface AppSettingsPatch {
     grok?: Partial<Omit<ProviderPreference<GrokModelOptions>, "modelOptions">> & {
       modelOptions?: Partial<GrokModelOptions>
     }
+    antigravity?: Partial<Omit<ProviderPreference<AntigravityModelOptions>, "modelOptions">> & {
+      modelOptions?: Partial<AntigravityModelOptions>
+    }
     pi?: Partial<Omit<ProviderPreference<PiModelOptions>, "modelOptions">> & {
       modelOptions?: Partial<PiModelOptions>
     }
@@ -1674,15 +1781,16 @@ export interface ChatCpuSnapshot {
 // the coding-agent CLIs (claude, codex, cursor-agent), gh, and OpenRouter.
 // ---------------------------------------------------------------------------
 
-export type AuthServiceId = "claude" | "codex" | "cursor" | "grok" | "gh" | "openrouter"
+export type AuthServiceId = "claude" | "codex" | "cursor" | "grok" | "antigravity" | "gh" | "openrouter"
 
-export const AUTH_SERVICE_ORDER: AuthServiceId[] = ["claude", "codex", "cursor", "grok", "gh", "openrouter"]
+export const AUTH_SERVICE_ORDER: AuthServiceId[] = ["claude", "codex", "cursor", "grok", "antigravity", "gh", "openrouter"]
 
 export const AUTH_SERVICE_LABELS: Record<AuthServiceId, string> = {
   claude: "Claude Code",
   codex: "Codex",
   cursor: "Cursor",
   grok: "Grok Build",
+  antigravity: "Antigravity",
   gh: "GitHub",
   openrouter: "OpenRouter",
 }
@@ -1746,7 +1854,10 @@ export interface ProviderAuthSnapshot {
  * OpenAI-compatible endpoint — don't conflate it with the OpenRouter card).
  */
 export function authServiceForProvider(provider: AgentProvider): AuthServiceId | null {
-  if (provider === "claude" || provider === "codex" || provider === "cursor" || provider === "grok") return provider
+  if (
+    provider === "claude" || provider === "codex" || provider === "cursor"
+    || provider === "grok" || provider === "antigravity"
+  ) return provider
   return null
 }
 

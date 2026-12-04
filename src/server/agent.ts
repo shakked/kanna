@@ -30,10 +30,12 @@ import type {
 } from "../shared/types"
 import { normalizeToolCall } from "../shared/tools"
 import type { ClientCommand } from "../shared/protocol"
-import type { RequestSecretsToolResult } from "../shared/secrets"
+import { secretRequestHeading, type RequestSecretsToolResult } from "../shared/secrets"
 import { AsyncQueue } from "./async-queue"
 import { KANNA_PROCESS_TAG_ENV } from "./chat-cpu"
 import { resolveClaudeExecutable } from "./claude-executable"
+import { projectFolderProblem, withClaudeLaunchDiagnostics } from "./claude-launch"
+import { LOG_PREFIX } from "../shared/branding"
 import { KannaToolRuntime, KannaToolEventFilter, type KannaToolHost } from "./kanna-tools"
 import type { KannaToolGateway } from "./kanna-tool-gateway"
 import { SecretsService } from "./secrets"
@@ -45,6 +47,7 @@ import type { AnalyticsReporter } from "./analytics"
 import { NoopAnalyticsReporter } from "./analytics"
 import { CodexAppServerManager } from "./codex-app-server"
 import { CursorCliManager } from "./cursor-cli"
+import { AntigravityCliManager } from "./antigravity-cli"
 import { fetchGrokAccountUsage, GrokCliManager } from "./grok-cli"
 import { PiAgentManager, resolvePiConnection } from "./pi-agent"
 import { type GenerateChatTitleResult, generateTitleForChatDetailed } from "./generate-title"
@@ -55,6 +58,7 @@ import {
   buildSkillSystemMessage,
   findSkillMentions,
   resolveSkillMentions,
+  scanAntigravitySkills,
   scanClaudeSkills,
   scanCodexSkills,
   scanCursorSkills,
@@ -67,6 +71,7 @@ import {
 } from "./attribution"
 import { buildKannaSystemInstructions, buildKannaSystemMessage } from "./harness-instructions"
 import {
+  applyAntigravityModels,
   applyClaudeSdkModels,
   applyCodexModels,
   applyCursorModels,
@@ -74,6 +79,7 @@ import {
   type ClaudeSdkModelInfo,
   cursorModelIdForOptions,
   getServerProviderCatalog,
+  normalizeAntigravityModelOptions,
   normalizeClaudeModelOptions,
   normalizeCodexModelOptions,
   normalizeCursorModelOptions,
@@ -228,8 +234,9 @@ function getToolRequestPreview(tool: PendingToolRequest["tool"]) {
   }
 
   if (tool.toolKind === "request_secrets") {
-    const reason = normalizePreviewText(tool.input.reason)
-    if (reason) return reason
+    // The heading alone: the sidebar row has room for a few words.
+    const title = normalizePreviewText(secretRequestHeading(tool.input).title)
+    if (title) return title
   }
 
   if (tool.toolKind === "exit_plan_mode") {
@@ -377,6 +384,7 @@ export interface AgentCoordinatorArgs {
   codexManager?: CodexAppServerManager
   cursorManager?: CursorCliManager
   grokManager?: GrokCliManager
+  antigravityManager?: AntigravityCliManager
   piManager?: PiAgentManager
   /** Keeps each harness's last model list for the next boot. None in tests. */
   modelCache?: ProviderModelCache
@@ -1172,6 +1180,13 @@ async function startClaudeSession(args: {
     } satisfies PermissionResult
   }
 
+  // A missing folder would surface as the SDK's "binary does not match this
+  // system's libc" (claude-launch.ts), so it's caught here, by name.
+  const folderProblem = projectFolderProblem(args.localPath)
+  if (folderProblem) {
+    console.warn(`${LOG_PREFIX} claude: not starting, ${folderProblem}`)
+    throw new Error(folderProblem)
+  }
   // The user's own `claude`, never the SDK's pinned copy (claude-executable.ts).
   const claudeExecutable = await resolveClaudeExecutable()
   if (!claudeExecutable.ok) throw new Error(claudeExecutable.message)
@@ -1220,13 +1235,13 @@ async function startClaudeSession(args: {
     // A readable version passed the minimum-version gate, and every CLI from
     // that version on echoes prompt ids. An override wrapper reports none.
     echoesPromptIds: claudeExecutable.version !== null,
-    stream: createClaudeHarnessStream(q, {
+    stream: withClaudeLaunchDiagnostics(createClaudeHarnessStream(q, {
       onCommandsChanged: (commands) => {
         commandsRef.current = commands
       },
       onRateLimitEvent: args.onRateLimitEvent,
       onTaskActivity: args.onSubagentActivity,
-    }),
+    }), { binaryPath: claudeExecutable.path, cwd: args.localPath }),
     getAccountInfo: async () => {
       try {
         return await q.accountInfo()
@@ -1299,6 +1314,7 @@ export class AgentCoordinator {
   private readonly codexManager: CodexAppServerManager
   private readonly cursorManager: CursorCliManager
   private readonly grokManager: GrokCliManager
+  private readonly antigravityManager: AntigravityCliManager
   private readonly piManager: PiAgentManager
   private readonly resolvePiConnection: () => Promise<import("./pi-agent").PiConnection | null>
   private readonly generateTitle: (messageContent: string, cwd: string) => Promise<GenerateChatTitleResult>
@@ -1313,6 +1329,7 @@ export class AgentCoordinator {
   private readonly modelCache: ProviderModelCache | null
   private cursorModelCatalogApplied = false
   private grokModelCatalogApplied = false
+  private antigravityModelCatalogApplied = false
   private codexModelCatalogRefresh: Promise<void> | null = null
   private claudeModelCatalogProbe: Promise<ClaudeModelProbeOutcome> | null = null
   /** When a Claude model list last arrived, from a probe or a chat's session. */
@@ -1386,6 +1403,7 @@ export class AgentCoordinator {
     this.codexManager.setProviderActivityListener?.((chatId) => this.touchIdleClose(chatId))
     this.cursorManager = args.cursorManager ?? new CursorCliManager()
     this.grokManager = args.grokManager ?? new GrokCliManager()
+    this.antigravityManager = args.antigravityManager ?? new AntigravityCliManager()
     this.piManager = args.piManager ?? new PiAgentManager()
     this.modelCache = args.modelCache ?? null
     this.resolvePiConnection = args.resolvePiConnection ?? resolvePiConnection
@@ -1467,6 +1485,24 @@ export class AgentCoordinator {
       }
     } catch {
       // grok missing or signed out — keep the static catalog.
+    }
+  }
+
+  async fetchAntigravityUsage() {
+    return await this.antigravityManager.fetchUsage()
+  }
+
+  async refreshAntigravityModelCatalog() {
+    if (this.antigravityModelCatalogApplied) return
+    try {
+      const models = await this.antigravityManager.listModels()
+      this.antigravityModelCatalogApplied = true
+      void this.modelCache?.record("antigravity", models)
+      if (applyAntigravityModels(models)) {
+        this.emitStateChange(undefined, { immediate: true })
+      }
+    } catch {
+      // agy missing or signed out — keep the static catalog.
     }
   }
 
@@ -1683,7 +1719,7 @@ export class AgentCoordinator {
   // outlives its turn so the next message skips the startup. Each holds a few
   // hundred MB, so one left idle is closed after the Settings timeout. The
   // next turn resumes it by `sessionToken`, the same way every chat comes
-  // back after Kanna restarts. Cursor and Grok spawn a process per turn and
+  // back after Kanna restarts. Cursor, Grok and Antigravity spawn a process per turn and
   // Pi runs in this process, so they have nothing to close.
   //
   // This follows T3 Code's ProviderSessionManager: the timer starts when a
@@ -2289,6 +2325,18 @@ export class AgentCoordinator {
       }
     }
 
+    if (provider === "antigravity") {
+      const model = normalizeServerModel(provider, options.model)
+      const modelOptions = normalizeAntigravityModelOptions(model, options.modelOptions, options.effort)
+      return {
+        model,
+        effort: modelOptions.reasoningEffort,
+        serviceTier: undefined,
+        planMode: catalog.supportsPlanMode ? Boolean(options.planMode) : false,
+        autoPlan: false,
+      }
+    }
+
     if (provider === "pi") {
       const modelOptions = normalizePiModelOptions(options.modelOptions, options.effort)
       return {
@@ -2491,6 +2539,11 @@ export class AgentCoordinator {
         return this.checkSessionArtifactFn("cursor", { cwd: args.cwd, sessionToken: args.sessionToken }) === "missing"
       case "grok":
         return this.checkSessionArtifactFn("grok", {
+          cwd: args.cwd,
+          sessionToken: args.pendingForkSessionToken ?? args.sessionToken,
+        }) === "missing"
+      case "antigravity":
+        return this.checkSessionArtifactFn("antigravity", {
           cwd: args.cwd,
           sessionToken: args.pendingForkSessionToken ?? args.sessionToken,
         }) === "missing"
@@ -2700,7 +2753,7 @@ export class AgentCoordinator {
     // the first prompt sent to the new harness (see handoff.ts).
     //
     // Skills: every "/name" in the prompt, translated per provider:
-    //   claude/grok/pi — a leading "/name" passes through (they expand it);
+    //   claude/grok/antigravity/pi — a leading "/name" passes through (they expand it);
     //                    the rest get the <system-message> failsafe.
     //   codex          — structured skill input item each + failsafe (added
     //                    by the codex manager, after attachments).
@@ -2741,7 +2794,7 @@ export class AgentCoordinator {
     const delegator = Boolean(this.store.getChat(args.chatId)?.delegator)
     // Also read here, so the setting reaches the next turn and never a running
     // one. Only Claude and Codex can be started without the user's servers:
-    // cursor-agent and grok have no launch option for it, and Pi has no MCP.
+    // cursor-agent, grok and agy have no launch option for it, and Pi has no MCP.
     const disablePreconfiguredMcp = this.disablePreconfiguredMcp()
     let turn: HarnessTurn
     if (args.provider === "claude") {
@@ -2799,6 +2852,29 @@ export class AgentCoordinator {
         planMode: args.planMode,
         sessionToken: chat.pendingForkSessionToken ?? chat.sessionToken,
         forkSession: Boolean(chat.pendingForkSessionToken),
+        onToolRequest,
+      })
+    } else if (args.provider === "antigravity") {
+      void this.refreshAntigravityModelCatalog()
+      const antigravityAgentId = buildKannaAgentId("antigravity", args.model)
+      turn = await this.antigravityManager.startTurn({
+        cwd: project.localPath,
+        customTools,
+        env: toolEnv,
+        content: buildPromptText(wireContent, args.attachments),
+        model: args.model,
+        effort: args.effort,
+        planMode: args.planMode,
+        sessionToken: chat.pendingForkSessionToken ?? chat.sessionToken,
+        forkSession: Boolean(chat.pendingForkSessionToken),
+        // The CLI has an append hook for its system prompt, so the session
+        // instructions are sent once, when the session is made.
+        instructions: buildKannaSystemInstructions(antigravityAgentId, { delegator }),
+        agentId: antigravityAgentId,
+        agentCorrection: buildKannaAgentCorrection(antigravityAgentId),
+        // Kanna, not the model, raises the plan approval, so the notice above
+        // cannot stop it. See `agent-to-agent.ts`.
+        skipPlanApproval: this.orchestration?.isAgentToAgent(args.chatId, args.source) ?? false,
         onToolRequest,
       })
     } else if (args.provider === "pi") {
@@ -3250,6 +3326,15 @@ export class AgentCoordinator {
         }
         return { provider: "grok", skills: scanGrokSkills({ cwd }), origin: "filesystem" }
       }
+      case "antigravity": {
+        // The CLI lists its commands only to an open session, so this is what
+        // the last turn in this directory was told, and the scan before one.
+        const live = this.antigravityManager.liveSkills(cwd)
+        if (live.length > 0) {
+          return { provider: "antigravity", skills: live, origin: "live" }
+        }
+        return { provider: "antigravity", skills: scanAntigravitySkills({ cwd }), origin: "filesystem" }
+      }
       case "pi": {
         const skills = await this.piManager.listSkills({ chatId: command.chatId, cwd })
         return { provider: "pi", skills, origin: "live" }
@@ -3275,11 +3360,11 @@ export class AgentCoordinator {
    * resolved against the same list the "/" menu shows (for codex, live
    * skills/list paths are what its structured item must exact-match).
    * Unresolved names stay plain text. The list is only fetched when some
-   * mention needs it, so an ordinary leading "/name" on claude/grok/pi costs
+   * mention needs it, so an ordinary leading "/name" on claude/grok/antigravity/pi costs
    * nothing extra.
    */
   private async resolvePromptSkills(provider: AgentProvider, chatId: string, content: string): Promise<SkillReference[]> {
-    const expandsLeading = provider === "claude" || provider === "grok" || provider === "pi"
+    const expandsLeading = provider === "claude" || provider === "grok" || provider === "antigravity" || provider === "pi"
     const mentions = findSkillMentions(content).filter((mention) => !(expandsLeading && mention.leading))
     if (mentions.length === 0) return []
     const { skills } = await this.listSkills({ type: "chat.listSkills", provider, chatId })
@@ -3854,6 +3939,7 @@ export class AgentCoordinator {
       if (
         (active.provider === "codex" && pendingTool.tool.toolKind === "exit_plan_mode")
         || active.provider === "grok"
+        || active.provider === "antigravity"
       ) {
         pendingTool.resolve(result)
       }
@@ -4016,9 +4102,9 @@ export class AgentCoordinator {
         await this.store.appendMessage(command.chatId, timestamped({ kind: "context_cleared" }))
       }
 
-      // Neither can hand the answer back to the running agent, so it goes in
-      // a follow-up turn on the same session (see grok-cli startTurn).
-      if (active.provider === "codex" || active.provider === "grok") {
+      // None of these can hand the answer back to the running agent, so it
+      // goes in a follow-up turn on the same session (see grok-cli startTurn).
+      if (active.provider === "codex" || active.provider === "grok" || active.provider === "antigravity") {
         active.postToolFollowUp = result.confirmed
           ? {
               content: result.message
@@ -4033,7 +4119,12 @@ export class AgentCoordinator {
               planMode: true,
             }
       }
-    } else if (pending.tool.toolKind === "ask_user_question" && active.provider === "grok") {
+    } else if (
+      pending.tool.toolKind === "ask_user_question"
+      // A Kanna tool's own question (`resultOwner: "tool"`) is answered in place.
+      && pending.resultOwner !== "tool"
+      && (active.provider === "grok" || active.provider === "antigravity")
+    ) {
       active.postToolFollowUp = {
         content: formatQuestionAnswersFollowUp(pending.tool.input.questions, command.result),
         planMode: active.planMode,

@@ -21,6 +21,7 @@ const PROVIDER_LABELS: Record<AgentProvider, string> = {
   codex: "Codex",
   cursor: "Cursor",
   grok: "Grok",
+  antigravity: "Antigravity",
   pi: "Pi",
 }
 
@@ -57,7 +58,7 @@ function SkillProviderIcons({ skillName, providers }: { skillName: string; provi
   )
 }
 
-/** "/Users/jake/.claude/skills/foo/SKILL.md" → "~/.claude/skills/foo". */
+/** "/Users/me/.claude/skills/foo/SKILL.md" → "~/.claude/skills/foo". */
 function formatSkillLocation(skillPath: string) {
   return skillPath
     .replace(/\/SKILL\.md$/, "")

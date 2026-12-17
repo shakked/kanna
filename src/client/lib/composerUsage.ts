@@ -78,6 +78,14 @@ function windowsForModel(provider: AgentProvider, windows: UsageLimitWindow[], m
       return !suffix || suffix === "All models" || suffix === modelLabel
     })
   }
+  if (provider === "antigravity") {
+    // One five-hour and one weekly bucket per model group ("Gemini Models",
+    // "Claude and GPT models"): a model is limited by the group naming it.
+    if (!model) return windows
+    const id = model.toLowerCase()
+    const own = windows.filter((window) => laneWords(window).some((word) => id.includes(word)))
+    return own.length > 0 ? own : windows
+  }
   if (provider === "grok") {
     // The all-products credit pool is the one every Grok model draws on.
     const pool = windows.filter((window) => window.id === "credits")
@@ -126,16 +134,37 @@ function windowMinutes(window: UsageLimitWindow): number {
   return Number.POSITIVE_INFINITY
 }
 
+/** A lane's family words, lowercased: "Claude and GPT models" → ["claude", "gpt"]. */
+function laneWords(window: UsageLimitWindow): string[] {
+  const suffix = window.label.split(" · ")[1] ?? ""
+  return suffix.toLowerCase().split(/\s+/).filter((word) => word && !/^(and|models?|products?)$/.test(word))
+}
+
+/** A lane window: one of several per span, named after " · " (not "All models"). */
+function isLane(window: UsageLimitWindow): boolean {
+  const suffix = window.label.split(" · ")[1]
+  return Boolean(suffix) && !/^All (models|products)$/i.test(suffix)
+}
+
+/** A window never started: nothing used and no reset running. */
+function isIdle(window: UsageLimitWindow): boolean {
+  return window.usedPercent === 0 && window.resetsAt === null
+}
+
 /**
  * "Current session (5-hour)" → "5h", "Weekly · All models" → "Wk",
- * "Weekly · Opus" → "Opus", "5-hour · GPT 5.3 Codex Spark" → "5h Spark".
+ * "Weekly · Opus" → "Opus", "5-hour · GPT 5.3 Codex Spark" → "5h Spark",
+ * "5-hour · Gemini Models" → "5h Gemini", "Weekly · Claude and GPT models" →
+ * "Wk Claude/GPT". A trailing "models" is dropped so two groups never both
+ * read "Models".
  */
 export function shortUsageLabel(window: UsageLimitWindow): string {
   const [base, suffix] = window.label.split(" · ")
   const span = /(\d+)-(minute|hour|day)/.exec(base)
   const head = span ? `${span[1]}${span[2][0]}` : /week/i.test(base) ? "Wk" : base.split(/\s+/)[0]
-  if (!suffix || /^All (models|products)$/.test(suffix)) return head
-  const lane = suffix.split(/\s+/).at(-1) ?? suffix
+  if (!suffix || /^All (models|products)$/i.test(suffix)) return head
+  const name = suffix.replace(/\s+(models?|products?)$/i, "").trim() || suffix
+  const lane = name.split(/\s+and\s+/i).map((part) => part.split(/\s+/).at(-1) ?? part).join("/")
   // Claude's weekly model lanes are one per family, so the family is enough.
   return window.id.startsWith("seven_day_") ? lane : `${head} ${lane}`
 }
@@ -156,8 +185,24 @@ export function selectComposerUsage(
 ): ComposerUsageRow[] | null {
   const providerSnapshot = snapshot?.providers.find((entry) => entry.provider === provider)
   if (!providerSnapshot || providerSnapshot.status !== "ok") return null
-  const rows = windowsForModel(provider, providerSnapshot.windows, model)
+  const windows = windowsForModel(provider, providerSnapshot.windows, model)
     .filter((window) => window.usedPercent !== null)
+  // With no model to narrow by (the sidebar), every lane shows: leave out a
+  // lane never started (0%, no reset) when another window of the same span
+  // has a real reading, so an untouched model group isn't an empty row.
+  const shown = model === null
+    ? windows.filter((window) => !(isLane(window) && isIdle(window) && windows.some((other) =>
+      other !== window && !isIdle(other) && windowMinutes(other) === windowMinutes(window))))
+    : windows
+  // One row per label, compared case-insensitively; a real reading wins over an idle one.
+  const byLabel = new Map<string, UsageLimitWindow>()
+  for (const window of shown) {
+    const key = shortUsageLabel(window).toLowerCase()
+    const held = byLabel.get(key)
+    if (!held || (isIdle(held) && !isIdle(window))) byLabel.set(key, window)
+  }
+  const rows = shown
+    .filter((window) => byLabel.get(shortUsageLabel(window).toLowerCase()) === window)
     .map((window) => windowAsOf(window, now))
     .map((window, index) => ({ window, index, minutes: windowMinutes(window) }))
     .sort((a, b) => a.minutes - b.minutes || a.index - b.index)

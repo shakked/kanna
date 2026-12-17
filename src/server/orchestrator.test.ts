@@ -8,11 +8,11 @@ import { AsyncQueue } from "./async-queue"
 import { createChatCommands } from "./chat-commands"
 import { EventStore } from "./event-store"
 import type { HarnessEvent, HarnessTurn } from "./harness-types"
-import { KannaToolRuntime } from "./kanna-tools"
+import { KannaToolRuntime, type KannaToolHost } from "./kanna-tools"
 import { DELIVERY_REQUIRED } from "./kanna-orchestration-tools"
 import { buildKannaSystemInstructions } from "./harness-instructions"
 import { buildKannaAgentId } from "./attribution"
-import { ChatOrchestrator, MAX_CHAT_DEPTH, MAX_LIVE_CHATS } from "./orchestrator"
+import { ChatOrchestrator, MAX_CHAT_DEPTH } from "./orchestrator"
 import type { ChatChange } from "./chat-commands"
 import { deriveChatSnapshot, deriveSidebarData } from "./read-models"
 import { timestamped } from "./transcript"
@@ -40,8 +40,12 @@ interface FakeTurn {
 
 class FakeCodex {
   readonly turns: FakeTurn[] = []
+  /** Each chat's Kanna tools, as its session was handed them. */
+  readonly tools = new Map<string, KannaToolHost>()
 
-  async startSession() {}
+  async startSession(args: { chatId: string; customTools?: KannaToolHost }) {
+    if (args.customTools) this.tools.set(args.chatId, args.customTools)
+  }
   stopSession() {}
   stopAll() {}
   getSessionPids() { return new Map<string, number>() }
@@ -649,23 +653,6 @@ describe("limits", () => {
     await expect(orchestrator.createChat(current, { message: "one too deep" })).rejects.toThrow("nest")
   })
 
-  test("one conversation can only have so many chats running, however they are nested", async () => {
-    const { orchestrator, codex, userChat } = await setup()
-    const root = await userChat()
-    const first = await orchestrator.createChat(root, { message: "0" })
-    for (let index = 1; index < MAX_LIVE_CHATS; index += 1) {
-      // Some from the top, some from a sub-chat: both count against the same total.
-      await orchestrator.createChat(index % 2 ? first.chatId : root, { message: String(index), subchat: index % 3 !== 0 })
-    }
-    await expect(orchestrator.createChat(root, { message: "one too many" })).rejects.toThrow("limit")
-
-    // A finished chat frees a place.
-    const leaf = [...codex.turns].reverse().find((turn) => turn.open && turn.chatId !== root && turn.chatId !== first.chatId)!
-    codex.finish(leaf.chatId, "done")
-    await until(() => orchestrator.readChat({ chatId: leaf.chatId }).chat.status === "completed")
-    await orchestrator.createChat(root, { message: "fits now", subchat: false })
-  })
-
   test("a chat in plan mode can only start chats in plan mode", async () => {
     const { orchestrator, codex, userChat } = await setup()
     const root = await userChat("plan the migration", { planMode: true })
@@ -843,7 +830,7 @@ describe("reading and updating", () => {
   test("get_context names the chat, its project and the providers", async () => {
     const { orchestrator, project, userChat } = await setup()
     const root = await userChat()
-    const context = orchestrator.getContext(root)
+    const context = await orchestrator.getContext(root)
     expect(context.chat).toMatchObject({ chatId: root, projectId: project.id, projectPath: project.localPath })
     expect(context.projects.map((entry) => entry.projectId)).toEqual([project.id])
     expect(context.providers.map((entry) => entry.provider)).toContain("codex")
@@ -1000,6 +987,42 @@ describe("reading a chat", () => {
     expect(tools[1]).toMatchObject({ kind: "tool_result", toolId: "w1", text: "Wrote 1000 lines to parser.ts" })
     // Prompts alone, the user's and agents' both.
     expect(orchestrator.readChat({ chatId: child, kinds: ["user_prompt"] }).entries.map((entry) => entry.text)).toEqual(["write the file", "now test it"])
+  })
+
+  test("tool bodies are read from the sidecar only for the entries the page reaches", async () => {
+    const context = await setup()
+    const { orchestrator, codex, userChat, store } = context
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "write three files" })
+    for (const id of ["a", "b", "c"]) {
+      codex.emit(child.chatId, timestamped({ kind: "tool_call", tool: { kind: "tool", toolKind: "write_file", toolName: "Write", toolId: id, input: { filePath: `${id}.ts`, content: id.repeat(30_000) } } } as TranscriptEntry))
+    }
+    codex.finish(child.chatId, "Written.")
+    await until(() => orchestrator.readChat({ chatId: child.chatId }).chat.status === "completed")
+    const asked: string[] = []
+    const original = store.getEntriesById.bind(store)
+    store.getEntriesById = ((chatId: string, ids: string[]) => {
+      asked.push(...ids)
+      return original(chatId, ids)
+    }) as typeof store.getEntriesById
+    const read = orchestrator.readChat({ chatId: child.chatId, after: -1, kinds: ["tool_call"] })
+    // The first fits, the second does not and ends the page; the third is never read.
+    expect(read.entries).toHaveLength(1)
+    expect(asked).toHaveLength(2)
+  })
+
+  test("a read forward to the end says how far it looked, past entries it did not return", async () => {
+    const { orchestrator, child } = await chatWithHistory()
+    const total = orchestrator.readChat({ chatId: child }).transcriptEntries
+    const none = orchestrator.readChat({ chatId: child, after: -1, kinds: ["interrupted"] })
+    expect(none.entries).toEqual([])
+    expect(none.scannedThrough).toBe(total - 1)
+    // From there, nothing new: nothing further to say.
+    expect(orchestrator.readChat({ chatId: child, after: total - 1, kinds: ["interrupted"] })).not.toHaveProperty("scannedThrough")
+    // A page with more to come has next instead.
+    expect(orchestrator.readChat({ chatId: child, after: -1, limit: 1 })).not.toHaveProperty("scannedThrough")
+    // Whether text at the end is a reply depends on what comes after, so "reply" never skips.
+    expect(orchestrator.readChat({ chatId: child, after: -1, kinds: ["reply"] })).not.toHaveProperty("scannedThrough")
   })
 
   test("position: the latest page, after, before, the last turn, and pages that link to each other", async () => {
@@ -1851,7 +1874,7 @@ describe("messages between agents", () => {
     // The first message of a chat it starts.
     const child = await orchestrator.createChat(root, { message: "audit the parser" })
     expect(codex.turn(child.chatId).content).toContain(NOBODY)
-    expect(codex.turn(child.chatId).content).toContain("Do not call request_user_input.")
+    expect(codex.turn(child.chatId).content).toContain("Do not call request_user_input or request_secrets: they fail here.")
     expect(codex.turn(child.chatId).content).not.toContain("AskUserQuestion")
     expect(codex.turn(child.chatId).skipPlanApproval).toBe(true)
     // In one notice with who sent it, after where the reply goes.
@@ -1941,17 +1964,17 @@ describe("messages between agents", () => {
     expect(codex.turn(child.chatId).content).toContain(NOBODY)
   })
 
-  test("the notice names Claude's tools to a Claude chat, and none to a provider that has none", async () => {
+  test("the notice names Claude's tools to a Claude chat, and only Kanna's to a provider that has none", async () => {
     const { orchestrator, userChat } = await setup()
     const root = await userChat()
     const child = await orchestrator.createChat(root, { message: "audit the parser" })
     const source = { kind: "agent" as const, chatId: root }
     const notice = (provider: "claude" | "cursor") => orchestrator.buildTurnNotices(child.chatId, source, { provider, planMode: false, autoPlan: false })[0]!
-    expect(notice("claude")).toContain("Do not call AskUserQuestion or ExitPlanMode.")
+    expect(notice("claude")).toContain("Do not call AskUserQuestion, ExitPlanMode or request_secrets: they fail here.")
     expect(notice("claude")).toStartWith("<system-message>This message was sent by the agent in Kanna chat")
     expect(notice("claude")).toEndWith("</system-message>")
     expect(notice("cursor")).toContain(NOBODY)
-    expect(notice("cursor")).not.toContain("Do not call")
+    expect(notice("cursor")).toContain("Do not call request_secrets: it fails here.")
     // With nothing known of the turn, the notice is as it was.
     expect(orchestrator.buildTurnNotices(child.chatId, source)[0]).not.toContain(NOBODY)
   })
@@ -2228,7 +2251,7 @@ describe("delegators", () => {
     const { orchestrator, userChat } = context
     const root = await delegatorChat(context)
     const other = await userChat("something else")
-    expect(orchestrator.getContext(root).chat).toMatchObject({ delegator: true })
+    expect((await orchestrator.getContext(root)).chat).toMatchObject({ delegator: true })
     expect(orchestrator.readChat({ chatId: root }).chat).toMatchObject({ delegator: true })
     const listed = orchestrator.listChats({}).chats
     expect(listed.find((chat) => chat.chatId === root)).toMatchObject({ delegator: true })
@@ -3070,5 +3093,73 @@ describe("stopping a chat with sub-chats", () => {
     const rows = orchestrator.getChildActivities(root)
     expect(rows.find((row) => row.chatId === child.chatId)).not.toHaveProperty("adopted")
     expect(rows.find((row) => row.chatId === other)).toMatchObject({ adopted: true, status: "running" })
+  })
+})
+
+describe("prompts for the user in a turn another chat started", () => {
+  const SECRETS = { title: "Stripe key", fields: [{ key: "STRIPE_KEY" }] }
+  const REFUSED = "Another chat sent you this work, and nobody is watching this chat, so nobody can enter secrets here."
+
+  async function requestSecrets(codex: FakeCodex, chatId: string) {
+    await until(() => codex.tools.has(chatId), "the chat's tools")
+    return codex.tools.get(chatId)!.execute("request_secrets", SECRETS)
+  }
+
+  function lastToolResult(store: EventStore, chatId: string) {
+    return store.getMessages(chatId).reverse().find((entry) => entry.kind === "tool_result")
+  }
+
+  test("a sub-chat's request_secrets fails at once, telling it to ask its parent, and the chat never waits", async () => {
+    const { orchestrator, codex, agent, store, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "deploy the worker" })
+
+    const result = await requestSecrets(codex, child.chatId)
+    expect(result.isError).toBe(true)
+    expect(result.content[0]!.text).toStartWith(REFUSED)
+    expect(result.content[0]!.text).toContain("name each secret you need and what it is for in your final reply")
+    expect(agent.getChatStatuses().get(child.chatId)).not.toBe("waiting_for_user")
+    expect(lastToolResult(store, child.chatId)).toMatchObject({ isError: true })
+
+    // Its reply is how the question reaches the parent, as any report does.
+    codex.finish(child.chatId, "Need STRIPE_KEY to deploy.")
+    codex.finish(root, "Handed off.")
+    await until(() => codex.turnsFor(root).length === 2, "the report's turn")
+    expect(codex.turn(root).content).toContain("Need STRIPE_KEY to deploy.")
+  })
+
+  test("a chat the user drives gets the form, and waits for them", async () => {
+    const { codex, agent, userChat } = await setup()
+    const root = await userChat()
+
+    const pending = requestSecrets(codex, root)
+    await until(() => agent.getChatStatuses().get(root) === "waiting_for_user", "the form")
+    await agent.cancel(root)
+    expect((await pending).content[0]!.text).not.toContain("Another chat sent you this work")
+  })
+
+  test("a chat another chat drives without being its parent is refused too, until the user types into it", async () => {
+    const { orchestrator, codex, agent, store, userChat } = await setup()
+    const root = await userChat()
+    // How a peer machine's link chat drives a chat: \`subchat: false\`, so it
+    // has a creator and no parent, and its prompts come from an agent.
+    const remote = await orchestrator.createChat(root, { message: "deploy the worker", subchat: false })
+    expect(store.getChat(remote.chatId)).toMatchObject({ createdByChatId: root })
+    expect(store.getChat(remote.chatId)?.parentChatId).toBeUndefined()
+
+    const refused = await requestSecrets(codex, remote.chatId)
+    expect(refused.isError).toBe(true)
+    expect(refused.content[0]!.text).toStartWith(REFUSED)
+
+    // The user typing into it is a person at the other end again.
+    codex.finish(remote.chatId, "Need STRIPE_KEY.")
+    await until(() => orchestrator.readChat({ chatId: remote.chatId }).chat.status === "completed")
+    codex.tools.delete(remote.chatId)
+    await agent.send({ type: "chat.send", chatId: remote.chatId, provider: "codex", content: "here, I'll enter it" })
+    await until(() => codex.turnsFor(remote.chatId).length === 2, "the user's turn")
+    const pending = requestSecrets(codex, remote.chatId)
+    await until(() => agent.getChatStatuses().get(remote.chatId) === "waiting_for_user", "the form")
+    await agent.cancel(remote.chatId)
+    expect((await pending).content[0]!.text).not.toContain("Another chat sent you this work")
   })
 })

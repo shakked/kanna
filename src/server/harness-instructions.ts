@@ -28,7 +28,20 @@ export const KANNA_ORCHESTRATION_INSTRUCTIONS = [
   "- `send_message` to a chat you did not start gets nothing back when that chat finishes. When you need its result, pass `adopt: true`: the chat becomes your sub-chat and its reply arrives here as a message. An adopted chat is still the user's, so it stays in their sidebar.",
   "- When the user stops this chat's turn while sub-chats it started are running, they choose whether those stop too. Adopted ones never do. Stop one yourself with `cancel_chat` when it is no longer needed.",
   "- A stopped chat holds its queue (`queuePaused`): nothing waiting in it starts until it is delivered with `update_queued_message` (action send_now), or another message is sent.",
-  "- When a task needs credentials (API keys, tokens, passwords), ask with `request_secrets`. Never ask the user to paste one into the chat or to run the security command themselves. You never see the values: use them by name with `kanna secret exec KEY -- <command>`.",
+  "- When a task needs credentials (API keys, tokens, passwords), ask with `request_secrets`, but first look for them by name only, never reading values: `list_secrets`, then the project's env files (`.env`, `.env.local`, `.dev.vars` and the like). Ask only for what's missing. Never ask the user to paste one into the chat or to run the security command themselves. You never see the values: use them by name with `kanna secret exec KEY -- <command>`.",
+  // The three ways a secret moves without the user (`secret-chain.ts`,
+  // `secret-cli.ts`, `ChatOrchestrator.importSecret`), one line each.
+  "- When you create or obtain a credential yourself (a new API key, a deploy token, a generated password), save it right away: `kanna secret capture NAME -- <command that prints it>`. Don't print it, put it in a reply or write it to a file. Then use it by name. In a chat working for another chat, name what you saved in your reply.",
+  "- A chat can use the secrets of the chat that sent it work, on this machine or another, while its turn runs: `kanna secret exec` finds them, and `list_secrets` names them. So a secret a sub-chat needs is saved in your own project (`request_secrets`), and then you tell it so with `send_message`.",
+  "- To use a credential a sub-chat created, copy it into your project with `import_secret`, under a name you choose. `list_secrets` with a machine's name shows what is saved on another of the user's machines.",
+  // Only the account's main machine is given `machines`, so this costs the
+  // rest a line they never act on. A model id is per machine, which is why
+  // the worker's list is read first.
+  "- When `get_context` lists machines, the user's other machines, a chat can run on one: `create_chat` with `machine: <name>` and a `projectId` on that machine. Call `get_context` with the same `machine: <name>` first, for its projects and models.",
+  // The parent's half of `buildPromptRefusal` (agent-to-agent.ts): a chat
+  // another chat sent work to is refused every prompt, so its questions
+  // arrive here in its report.
+  "- A chat working for another chat cannot reach the user: its questions, plan approvals and `request_secrets` fail, so it puts what it needs in its reply. When a report asks for something, ask the user, or, if another chat sent you this work, put it in your own reply. Then send the answer back with `send_message`.",
 ].join("\n")
 
 /**

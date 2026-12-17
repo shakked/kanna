@@ -35,6 +35,24 @@ export interface ChatReadAnchor {
   offsetFromMessage?: number
 }
 
+/**
+ * Where a delegated chat really runs, and what it was asked to run with: a
+ * chat on another machine of the account (`peer-turn.ts`). `provider`,
+ * `model` and `effort` are that machine's to check, so they are kept as the
+ * agent gave them and never fitted to this machine's catalog.
+ */
+export interface ChatRemote {
+  /** The worker's subdomain. */
+  machine: string
+  /** A project on the worker. */
+  projectId: string
+  delegator: boolean
+  provider?: string
+  model?: string
+  effort?: string
+  planMode?: boolean
+}
+
 export interface ChatRecord {
   id: string
   projectId: string
@@ -189,6 +207,19 @@ export interface ChatRecord {
   delegator?: true
   /** Settings an agent staged for the next turn (`update_chat`). See `ChatNextRun`. */
   nextRun?: ChatNextRun
+  /**
+   * Set on a chat whose work runs on another machine. It is an ordinary
+   * sub-chat here, with a transcript and a report, but its turn is a peer
+   * turn that forwards the prompt and mirrors the replies, not a local agent.
+   * Set when the chat is made; a later message can change the run settings.
+   */
+  remote?: ChatRemote
+  /**
+   * Set on a link chat (`peer-handler.ts`): the subdomain of the machine it
+   * stands for, whose chats start chats here. Kept apart from the title, which
+   * the user can rename, so the client can always say which machine it is.
+   */
+  peerMachine?: string
   /** The chat this one was forked from. */
   forkedFromChatId?: string
   /**
@@ -330,6 +361,18 @@ export type ChatEvent =
       delegator?: boolean
       /** See `ChatRecord.hidden`. Absent on a listed chat, and on logs from before the field. */
       hidden?: boolean
+      /** See `ChatRecord.remote`. */
+      remote?: ChatRemote
+      /** See `ChatRecord.peerMachine`. */
+      peerMachine?: string
+    }
+  | {
+      v: 2
+      /** New run settings for a chat on another machine. See `ChatRecord.remote`. */
+      type: "chat_remote_set"
+      timestamp: number
+      chatId: string
+      remote: ChatRemote
     }
   | {
       v: 2

@@ -2,11 +2,18 @@ import { describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, utimesSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { deriveChatSnapshot, deriveChatTouchedFiles, deriveLocalProjectsSnapshot, deriveSidebarData, SIDEBAR_ACTIVITY_RESOLUTION_MS } from "./read-models"
+import { deriveChatSnapshot, deriveChatTouchedFiles, deriveLocalProjectsSnapshot, deriveSidebarData, deriveStatus, SIDEBAR_ACTIVITY_RESOLUTION_MS } from "./read-models"
 import { createEmptyState, type TouchedFile } from "./events"
 import type { WorkingTreeProbe } from "./diff-store"
 
 describe("read models", () => {
+  test("a chat whose turn a shutdown cut short reads as starting until it resumes", () => {
+    const chat = { lastTurnOutcome: null, resumePending: true } as unknown as Parameters<typeof deriveStatus>[0]
+    expect(deriveStatus(chat)).toBe("starting")
+    expect(deriveStatus(chat, "running")).toBe("running")
+    expect(deriveStatus({ ...chat, resumePending: false })).toBe("idle")
+  })
+
   test("a hidden chat stays in the project's chats but is left out of the lists it shows", () => {
     const state = createEmptyState()
     const now = Date.now()
@@ -104,6 +111,24 @@ describe("read models", () => {
     expect(snapshot("waiting")?.runtime.status).toBe("waiting_on_subagent")
     expect(snapshot("failed")?.runtime.status).toBe("failed")
     expect(snapshot("resting")?.runtime.status).toBe("idle")
+  })
+
+  test("a chat running on another machine names its id there once it has started", () => {
+    const state = createEmptyState()
+    state.projectsById.set("p", { id: "p", localPath: "/tmp/p", title: "P", createdAt: 1, updatedAt: 1 })
+    const remote = { machine: "devbox", projectId: "w", delegator: false }
+    for (const [id, sessionToken] of [["started", "worker-9:4"], ["pending", null]] as const) {
+      state.chatsById.set(id, {
+        id, projectId: "p", title: id, createdAt: 1, updatedAt: 1, unread: false, provider: null,
+        planMode: false, autoPlan: false, sessionToken, hasMessages: true, lastMessageAt: 1, lastTurnOutcome: null, remote,
+      })
+    }
+
+    const rows = deriveSidebarData(state, new Map()).projectGroups[0]!.chats
+    expect(Object.fromEntries(rows.map((row) => [row.chatId, [row.remoteMachine, row.remoteChatId]]))).toEqual({
+      started: ["devbox", "worker-9"],
+      pending: ["devbox", undefined],
+    })
   })
 
   test("a sub-chat's snapshot names its parent, and a chat of the user's own names none", () => {

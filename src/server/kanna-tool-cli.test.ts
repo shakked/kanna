@@ -122,7 +122,10 @@ test("--help is the tool's description and each parameter, from its schema", asy
   expect(toolHelp(spec("send_message"))).toContain("  --delivery <queue|steer>  required\n      Required. queue waits")
   expect(toolHelp(spec("read_chat"))).toContain("  --kinds <JSON array>\n")
   expect(toolHelp(spec("request_secrets"))).toContain("Each item: { key: string, label?: string, description?: string, secret?: boolean, optional?: boolean }")
-  expect(toolHelp(spec("get_context"))).toContain("Parameters: none")
+  expect(toolHelp(spec("get_context"))).toContain("  --machine <string>\n      One of the names in machines.")
+  expect(toolHelp(spec("list_secrets"))).toContain("  --machine <string>\n      One of the names in get_context's machines")
+  // A tool with nothing to pass says so. None of Kanna's is one today.
+  expect(toolHelp({ ...spec("list_secrets"), inputSchema: { type: "object", properties: {} } } as never)).toContain("Parameters: none")
 })
 
 describe("calls through the gateway", () => {

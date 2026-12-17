@@ -2,7 +2,7 @@ import type { PerformanceLog } from "./performance-log"
 import type { ServerWebSocket } from "bun"
 import { homedir } from "node:os"
 import { PROTOCOL_VERSION } from "../shared/types"
-import type { ClientEnvelope, ServerEnvelope, SubscriptionTopic } from "../shared/protocol"
+import type { ClientEnvelope, PeerTurnEvent, ServerEnvelope, SubscriptionTopic } from "../shared/protocol"
 import { isClientEnvelope } from "../shared/protocol"
 import { diffSidebarIndex, indexSidebarData, type SidebarIndex } from "../shared/sidebar-patch"
 import type { AgentCoordinator } from "./agent"
@@ -33,6 +33,11 @@ import type { UpdateManager } from "./update-manager"
 import type { UsageLimitsManager } from "./usage-limits"
 import type { ChatCpuMonitor } from "./chat-cpu"
 import { deriveChatSnapshot, deriveChatTouchedFiles, deriveLocalProjectsSnapshot, deriveSidebarData } from "./read-models"
+import { linkChatMachine } from "./peer-link-machine"
+import { readPeerFile, readPeerMedia } from "./peer-files"
+import { PEER_COMMANDS, PEER_SOCKET_LEASE_CLOSE, PEER_SOCKET_LEASE_MS, PEER_SOCKET_REVOKED_CLOSE, PEER_TOPICS } from "./peer-socket"
+import { initialChatWindowStart, sliceChatWindow } from "./chat-window-route"
+import type { PeerRelay } from "./peer-relay"
 import type {
   AppSettingsSnapshot,
   ChatSnapshot,
@@ -109,6 +114,24 @@ export interface ClientState {
    * push waiting out the interval, if any.
    */
   chatBackgroundPushes?: Map<string, { at: number; timer: ReturnType<typeof setTimeout> | null }>
+  /**
+   * Set on the main machine's read-only socket (peer-socket.ts): the caller
+   * its token was minted for, and when. Absent on every other socket.
+   */
+  peer?: {
+    caller: string
+    mintedAt: number
+    lease?: ReturnType<typeof setTimeout>
+    /** The `peer.turn` event last sent per chat subscription, serialized. */
+    turnSent?: Map<string, string>
+  }
+  /**
+   * Chat subscriptions relayed from another machine (peer-relay.ts), by
+   * subscription, with the chat each holds the relay open for.
+   */
+  relayed?: Map<string, string>
+  /** Where each chat subscription's last push came from: the relay, or this machine's store. */
+  chatSources?: Map<string, "remote" | "local">
 }
 
 interface CreateWsRouterArgs {
@@ -152,6 +175,19 @@ interface CreateWsRouterArgs {
   > | null
   /** Overrides `BACKGROUND_CHAT_PUSH_INTERVAL_MS`; tests shorten it. */
   backgroundChatPushIntervalMs?: number
+  /**
+   * Where a chat the main machine started here stands, for its peer socket:
+   * null for a chat that caller did not start (peer-handler.ts `turnState`).
+   */
+  peerTurnState?: (caller: string, chatId: string) => PeerTurnEvent | null
+  /** Overrides `PEER_SOCKET_LEASE_MS`; tests shorten it. */
+  peerSocketLeaseMs?: number
+  /**
+   * The chats this machine shows from another machine (peer-relay.ts): a
+   * delegated chat's stand-in, or a worker's chat opened to read. Without
+   * it every chat is pushed from this machine's store.
+   */
+  relay?: PeerRelay
   /**
    * The chat actions, shared with the orchestrator so an agent's tools run
    * the same code as these commands. Built here when not handed in.
@@ -268,6 +304,9 @@ export function createWsRouter({
   providerAuth,
   backgroundChatPushIntervalMs = BACKGROUND_CHAT_PUSH_INTERVAL_MS,
   chatCommands: providedChatCommands,
+  peerTurnState,
+  peerSocketLeaseMs = PEER_SOCKET_LEASE_MS,
+  relay,
 }: CreateWsRouterArgs) {
   const sockets = new Set<ServerWebSocket<ClientState>>()
   let pendingBroadcastTimer: ReturnType<typeof setTimeout> | null = null
@@ -766,18 +805,9 @@ export function createWsRouter({
     const starts = ensureChatWindowStarts(ws)
     const existing = starts.get(subscriptionId)
     if (existing !== undefined) return existing
-    const start = store.getChat(chatId)
-      ? store.getInitialTranscriptWindowStart(chatId, transcriptWindowAssistantMessages())
-      : 0
+    const start = initialChatWindowStart(store, chatId, transcriptWindowAssistantMessages())
     starts.set(subscriptionId, start)
     return start
-  }
-
-  /** Cut a full-transcript snapshot down to what starts at `windowStart`. */
-  function sliceChatWindow(data: ChatSnapshot, windowStart: number): ChatSnapshot {
-    const offset = Math.max(0, Math.min(windowStart - data.startIndex, data.messages.length))
-    if (offset === 0) return data
-    return { ...data, messages: data.messages.slice(offset), startIndex: data.startIndex + offset }
   }
 
   /**
@@ -830,6 +860,15 @@ export function createWsRouter({
     if (topic.type !== "chat") return
     const span = topic.cachedSpan
     if (!span || span.end <= 0 || span.start < 0 || span.start > span.end) return
+    // A relayed chat's cache is the other machine's transcript, checked
+    // against the window relayed from there.
+    const relayed = relay?.target(topic.chatId) ? relay.view(topic.chatId) : null
+    if (relayed) {
+      if (relayed.messages[span.end - 1 - relayed.startIndex]?._id !== span.endEntryId) return
+      ensureChatEntrySpans(ws).set(subscriptionId, { start: span.start, end: span.end })
+      ;(ws.data.chatSources ??= new Map()).set(subscriptionId, "remote")
+      return
+    }
     // A client can hold a cache for a chat this machine has since pruned.
     // Reading it would throw, and this runs outside the command try/catch on a
     // handler nobody awaits — so an unhandled rejection rather than the empty
@@ -882,6 +921,42 @@ export function createWsRouter({
     ws.data.chatBackgroundPushes?.delete(subscriptionId)
   }
 
+  /**
+   * The relayed window of a chat subscription, or undefined for a chat of
+   * this machine's own. The relay is held open for as long as some
+   * subscription shows the chat; `view` is null until the other machine has
+   * sent it, or while it cannot be reached.
+   */
+  function relayView(ws: ServerWebSocket<ClientState>, subscriptionId: string, chatId: string) {
+    if (!relay) return undefined
+    const held = ws.data.relayed?.get(subscriptionId)
+    if (held !== chatId) {
+      releaseRelayed(ws, subscriptionId)
+      // A stand-in becomes relayed once its first turn names the worker's chat.
+      if (!relay.target(chatId)) return undefined
+      relay.retain(chatId)
+      ;(ws.data.relayed ??= new Map()).set(subscriptionId, chatId)
+    }
+    return { view: relay.view(chatId) }
+  }
+
+  function releaseRelayed(ws: ServerWebSocket<ClientState>, subscriptionId: string) {
+    const held = ws.data.relayed?.get(subscriptionId)
+    if (held === undefined) return
+    ws.data.relayed!.delete(subscriptionId)
+    relay?.release(held)
+  }
+
+  /** Forget what a chat subscription was sent, so its next push is a full window. */
+  function forgetChatWindow(ws: ServerWebSocket<ClientState>, subscriptionId: string) {
+    ws.data.snapshotSignatures?.delete(subscriptionId)
+    ws.data.chatEntrySpans?.delete(subscriptionId)
+    ws.data.chatWindowStarts?.delete(subscriptionId)
+    ws.data.chatOutlineCounts?.delete(subscriptionId)
+    ws.data.chatTurnFoldsSent?.delete(subscriptionId)
+    ws.data.chatProvidersSent?.delete(subscriptionId)
+  }
+
   async function pushSnapshots(
     ws: ServerWebSocket<ClientState>,
     options?: {
@@ -919,25 +994,48 @@ export function createWsRouter({
       }
       if (topic.type === "chat") {
         if (topic.background && !admitBackgroundChatPush(ws, id)) continue
-        if (store.prepareTranscript && store.getChat(topic.chatId)) await store.prepareTranscript(topic.chatId)
+        const relayed = relayView(ws, id, topic.chatId)
+        if (!relayed?.view && store.prepareTranscript && store.getChat(topic.chatId)) await store.prepareTranscript(topic.chatId)
         if (ws.data.subscriptions.get(id) !== topic) continue
         const started = performance.now()
         const spans = ensureChatEntrySpans(ws)
-        let windowStart = store.state.chatsById.has(topic.chatId) ? getChatWindowStart(ws, id, topic.chatId) : 0
-        const end = typeof store.getTranscriptLength === "function" && store.getChat(topic.chatId) ? store.getTranscriptLength(topic.chatId) : undefined
-        const checks = ws.data.chatWindowChecks ??= new Map()
-        if (end !== undefined && ws.data.chatFollowing?.get(id) && end - (checks.get(id) ?? windowStart) >= 64) {
-          checks.set(id, end)
-          windowStart = store.getRollingTranscriptWindowStart(topic.chatId, windowStart, transcriptWindowAssistantMessages())
-          ensureChatWindowStarts(ws).set(id, windowStart)
+        // A chat that runs on another machine is pushed from the window
+        // relayed from there, and from its stand-in here while that machine
+        // cannot be reached. A switch between the two is a different
+        // transcript, so the socket starts over with a full window.
+        const source = relayed?.view ? "remote" : "local"
+        const sources = (ws.data.chatSources ??= new Map())
+        if (sources.get(id) !== source) {
+          if (sources.has(id)) forgetChatWindow(ws, id)
+          sources.set(id, source)
         }
+        let windowStart: number
+        let end: number | undefined
         const previous = spans.get(id)
-        const advanced = previous && windowStart > previous.start
-        const fromIndex = !advanced && previous && previous.start === windowStart && end !== undefined && previous.end <= end
-          ? previous.end
-          : windowStart
-        const full = getChatSnapshotData(topic.chatId, options?.cache, fromIndex)
-        const data = full ? sliceChatWindow(full, windowStart) : full
+        let advanced = false
+        let data: ChatSnapshot | null
+        if (relayed?.view) {
+          // The other machine sized and moves this window.
+          data = relayed.view
+          windowStart = data.startIndex
+          end = data.startIndex + data.messages.length
+        } else {
+          windowStart = store.state.chatsById.has(topic.chatId) ? getChatWindowStart(ws, id, topic.chatId) : 0
+          end = typeof store.getTranscriptLength === "function" && store.getChat(topic.chatId) ? store.getTranscriptLength(topic.chatId) : undefined
+          const checks = ws.data.chatWindowChecks ??= new Map()
+          if (end !== undefined && ws.data.chatFollowing?.get(id) && end - (checks.get(id) ?? windowStart) >= 64) {
+            checks.set(id, end)
+            windowStart = store.getRollingTranscriptWindowStart(topic.chatId, windowStart, transcriptWindowAssistantMessages())
+            ensureChatWindowStarts(ws).set(id, windowStart)
+          }
+          advanced = Boolean(previous && windowStart > previous.start)
+          const fromIndex = !advanced && previous && previous.start === windowStart && end !== undefined && previous.end <= end
+            ? previous.end
+            : windowStart
+          const full = getChatSnapshotData(topic.chatId, options?.cache, fromIndex)
+          data = full ? sliceChatWindow(full, windowStart) : full
+          if (data && relayed) data = relay!.offline(topic.chatId, data)
+        }
         const outlineCounts = ensureChatOutlineCounts(ws)
         const providersSent = ensureChatProvidersSent(ws)
         const foldsSent = (ws.data.chatTurnFoldsSent ??= new Map())
@@ -1028,6 +1126,35 @@ export function createWsRouter({
       }
       snapshotSignatures.set(id, signature)
       send(ws, envelope)
+    }
+    if (ws.data.peer) pushPeerTurnStates(ws, options?.onlySubscriptionId)
+  }
+
+  /**
+   * The `peer.turn` event of each chat a peer socket watches that its caller
+   * started, when it changed. On every push to the socket, whatever the push
+   * was for: a chat's standing also moves with its sub-chats and queue,
+   * which are other chats' changes. Each is a few fields, so this is cheap.
+   */
+  function pushPeerTurnStates(ws: ServerWebSocket<ClientState>, onlySubscriptionId?: string) {
+    const peer = ws.data.peer
+    if (!peer || !peerTurnState) return
+    const sent = (peer.turnSent ??= new Map())
+    for (const [id, topic] of ws.data.subscriptions) {
+      if (topic.type !== "chat" || (onlySubscriptionId !== undefined && id !== onlySubscriptionId)) continue
+      const event = peerTurnState(peer.caller, topic.chatId)
+      if (!event) continue
+      const json = JSON.stringify(event)
+      if (sent.get(id) === json) continue
+      sent.set(id, json)
+      send(ws, { v: PROTOCOL_VERSION, type: "event", id, event })
+    }
+  }
+
+  /** Close every peer socket of the callers `drop` picks, with the code main backs off on. */
+  function closePeerSockets(drop: (caller: string) => boolean) {
+    for (const ws of sockets) {
+      if (ws.data.peer && drop(ws.data.peer.caller)) ws.close(PEER_SOCKET_REVOKED_CLOSE, "Peer access revoked")
     }
   }
 
@@ -1121,6 +1248,8 @@ export function createWsRouter({
 
   function broadcastError(message: string) {
     for (const ws of sockets) {
+      // This machine's own errors, for its own pages.
+      if (ws.data.peer) continue
       send(ws, {
         v: PROTOCOL_VERSION,
         type: "error",
@@ -1347,6 +1476,32 @@ export function createWsRouter({
     try {
       if (command.type !== "chat.create" && "chatId" in command && typeof command.chatId === "string") {
         await chatCreated(command.chatId)
+      }
+      // A chat shown from another machine: its reads go there, under its id
+      // there. One opened to read only has nothing here for anything else.
+      const relayTarget = relay && "chatId" in command && typeof command.chatId === "string" ? relay.target(command.chatId) : null
+      if (relay && relayTarget && "chatId" in command && typeof command.chatId === "string") {
+        const readOnly = relayTarget.local === null
+        if (relay.forwards(command.type) && (readOnly || relay.view(command.chatId))) {
+          if (command.type === "chat.loadOlder") {
+            for (const [subscriptionId, topic] of ws.data.subscriptions) {
+              if (topic.type === "chat" && topic.chatId === command.chatId) ws.data.chatFollowing?.set(subscriptionId, false)
+            }
+          }
+          const result = await relay.command(command.chatId, command as Extract<typeof command, { chatId: string }>)
+          send(ws, { v: PROTOCOL_VERSION, type: "ack", id, ...(result === undefined ? {} : { result }) })
+          return
+        }
+        if (readOnly) {
+          // What a page does to a chat it shows (read marks, its place in
+          // it) has no record here to land on, and is not the other
+          // machine's to be told.
+          if (command.type === "chat.markRead" || command.type === "chat.setReadAnchor" || command.type === "chat.getReadAnchor") {
+            send(ws, { v: PROTOCOL_VERSION, type: "ack", id, ...(command.type === "chat.getReadAnchor" ? { result: null } : {}) })
+            return
+          }
+          throw new Error(`This chat runs on ${relayTarget.machine}, and opens here to read only. Open it there to change it.`)
+        }
       }
       if ("chatId" in command && typeof command.chatId === "string" && store.prepareTranscript && store.getChat(command.chatId)) {
         if (["chat.getEntryDebugRaw", "chat.getToolEntries", "chat.loadOlder", "chat.getReadAnchor"].includes(command.type)) {
@@ -1790,7 +1945,12 @@ export function createWsRouter({
           return
         }
         case "chat.delete": {
+          const link = store.getChat(command.chatId)
           await finishChatCommand(ws, id, await chatCommands.delete(command.chatId))
+          // A link chat is the caller's standing here: with it gone, so is
+          // what that caller's sockets were reading.
+          const caller = link ? linkChatMachine(link) : undefined
+          if (caller) closePeerSockets((each) => each === caller)
           return
         }
         case "chat.touchedFiles": {
@@ -1862,6 +2022,14 @@ export function createWsRouter({
           }
           const result = store.getEntriesById(command.chatId, command.entryIds)
           send(ws, { v: PROTOCOL_VERSION, type: "ack", id, result })
+          return
+        }
+        case "peer.readFile": {
+          send(ws, { v: PROTOCOL_VERSION, type: "ack", id, result: await readPeerFile(store, command.projectId, command.path) })
+          return
+        }
+        case "peer.readMedia": {
+          send(ws, { v: PROTOCOL_VERSION, type: "ack", id, result: await readPeerMedia(store, command.chatId, command.name) })
           return
         }
         case "chat.loadOlder": {
@@ -2201,9 +2369,21 @@ export function createWsRouter({
     },
     handleOpen(ws: ServerWebSocket<ClientState>) {
       sockets.add(ws)
+      const peer = ws.data.peer
+      if (peer) {
+        // One main per account: a socket from a new one means the old one
+        // was replaced, and its sockets go now rather than at their lease.
+        closePeerSockets((caller) => caller !== peer.caller)
+        const left = peer.mintedAt + peerSocketLeaseMs - Date.now()
+        peer.lease = setTimeout(() => ws.close(PEER_SOCKET_LEASE_CLOSE, "Peer lease expired"), Math.max(0, left))
+      }
     },
     handleClose(ws: ServerWebSocket<ClientState>) {
       sockets.delete(ws)
+      if (ws.data.peer?.lease) clearTimeout(ws.data.peer.lease)
+      ws.data.peer?.turnSent?.clear()
+      for (const subscriptionId of [...(ws.data.relayed?.keys() ?? [])]) releaseRelayed(ws, subscriptionId)
+      ws.data.chatSources?.clear()
       ws.data.subscriptions.clear()
       ws.data.snapshotSignatures?.clear()
       ws.data.chatEntrySpans?.clear()
@@ -2219,6 +2399,22 @@ export function createWsRouter({
     },
     broadcastSnapshots,
     broadcastChatStateImmediately,
+    /**
+     * A peer call or socket mint arrived from `caller`, which kanna.sh
+     * vouches is main now: any other caller's sockets are a former main's.
+     */
+    peerCallerSeen(caller: string) {
+      closePeerSockets((each) => each !== caller)
+    },
+    /** Push the `peer.turn` events of a chat now: a command there began waiting on a secret. */
+    pushPeerTurnState(chatId: string) {
+      for (const ws of sockets) {
+        if (!ws.data.peer) continue
+        for (const [id, topic] of ws.data.subscriptions) {
+          if (topic.type === "chat" && topic.chatId === chatId) pushPeerTurnStates(ws, id)
+        }
+      }
+    },
     broadcastSidebar: () => {
       // Called by the worktree probe and the prune sweep, whose inputs the
       // store version does not see; the bump invalidates the sidebar memo.
@@ -2245,6 +2441,18 @@ export function createWsRouter({
         return
       }
 
+      // Main's socket reads chats and nothing else (peer-socket.ts). Checked
+      // before a subscription is on the books or a command runs.
+      if (ws.data.peer) {
+        const refused = parsed.type === "subscribe"
+          ? !PEER_TOPICS.has(parsed.topic?.type)
+          : parsed.type === "command" && !PEER_COMMANDS.has(parsed.command?.type)
+        if (refused) {
+          send(ws, { v: PROTOCOL_VERSION, type: "error", id: parsed.id, message: "Not available to another machine" })
+          return
+        }
+      }
+
       if (parsed.type === "subscribe") {
         const snapshotSignatures = ensureSnapshotSignatures(ws)
         ws.data.subscriptions.set(parsed.id, parsed.topic)
@@ -2258,8 +2466,19 @@ export function createWsRouter({
         ws.data.chatFollowing?.delete(parsed.id)
         ws.data.chatWindowChecks?.delete(parsed.id)
         ws.data.sidebarPatchBases?.delete(parsed.id)
+        // A resubscribe after a reconnect gets the chat's standing again,
+        // and with it any secret still waited on.
+        ws.data.peer?.turnSent?.delete(parsed.id)
+        ws.data.chatSources?.delete(parsed.id)
+        releaseRelayed(ws, parsed.id)
         clearBackgroundChatPush(ws, parsed.id)
         if (parsed.topic.type === "chat-cpu") syncChatCpuActive()
+        // A chat shown from another machine opens on that machine's window,
+        // when it comes soon enough, rather than flashing the stand-in's.
+        if (parsed.topic.type === "chat" && relayView(ws, parsed.id, parsed.topic.chatId)) {
+          await relay!.ready(parsed.topic.chatId)
+          if (ws.data.subscriptions.get(parsed.id) !== parsed.topic) return
+        }
         // After the subscription is on the books, so an unsubscribe that
         // arrives during the wait finds it and takes it off.
         if (parsed.topic.type === "chat" && chatCreations.has(parsed.topic.chatId)) {
@@ -2323,6 +2542,9 @@ export function createWsRouter({
         ws.data.chatFollowing?.delete(parsed.id)
         ws.data.chatWindowChecks?.delete(parsed.id)
         ws.data.sidebarPatchBases?.delete(parsed.id)
+        ws.data.peer?.turnSent?.delete(parsed.id)
+        ws.data.chatSources?.delete(parsed.id)
+        releaseRelayed(ws, parsed.id)
         clearBackgroundChatPush(ws, parsed.id)
         send(ws, { v: PROTOCOL_VERSION, type: "ack", id: parsed.id })
         return

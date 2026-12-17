@@ -13,6 +13,7 @@ import { STORE_VERSION } from "../shared/types"
 import {
   type ChatEvent,
   type ChatRecord,
+  type ChatRemote,
   type ProjectEvent,
   type QueuedMessageEvent,
   type ScheduleEvent,
@@ -318,6 +319,7 @@ function getReplayEventPriority(event: StoreEvent) {
     case "chat_hidden_set":
     case "chat_delegator_set":
     case "chat_next_run_set":
+    case "chat_remote_set":
       return 9
     case "chat_pin_set":
     case "chat_deleted":
@@ -818,8 +820,17 @@ export class EventStore {
           ...(event.createdByChatId ? { createdByChatId: event.createdByChatId } : {}),
           ...(event.delegator ? { delegator: true as const } : {}),
           ...(event.hidden ? { hidden: true as const } : {}),
+          ...(event.remote ? { remote: event.remote } : {}),
+          ...(event.peerMachine ? { peerMachine: event.peerMachine } : {}),
         }
         this.state.chatsById.set(chat.id, chat)
+        break
+      }
+      case "chat_remote_set": {
+        const chat = this.state.chatsById.get(event.chatId)
+        // Only a chat made remote: this never turns a local chat into one.
+        if (!chat?.remote) break
+        chat.remote = event.remote
         break
       }
       case "chat_hidden_set": {
@@ -1497,7 +1508,7 @@ export class EventStore {
   async createChat(
     projectId: string,
     lineage?: { parentChatId?: string; createdByChatId?: string },
-    options?: { delegator?: boolean; chatId?: string; hidden?: boolean },
+    options?: { delegator?: boolean; chatId?: string; hidden?: boolean; remote?: ChatRemote; peerMachine?: string },
   ) {
     const project = this.state.projectsById.get(projectId)
     if (!project || project.deletedAt) {
@@ -1524,6 +1535,8 @@ export class EventStore {
       ...(options?.delegator ? { delegator: true } : {}),
       // A chat started under another is shown with it unless told otherwise.
       ...((options?.hidden ?? Boolean(lineage?.parentChatId)) ? { hidden: true } : {}),
+      ...(options?.remote ? { remote: options.remote } : {}),
+      ...(options?.peerMachine ? { peerMachine: options.peerMachine } : {}),
     }
     await this.append(this.chatsLogPath, event)
     return this.state.chatsById.get(chatId)!
@@ -2021,6 +2034,20 @@ export class EventStore {
       timestamp: Date.now(),
       chatId,
       hidden,
+    }
+    await this.append(this.chatsLogPath, event)
+  }
+
+  /** New run settings for a chat on another machine, for its next turn there. See `ChatRecord.remote`. */
+  async setChatRemote(chatId: string, remote: ChatRemote) {
+    const chat = this.requireChat(chatId)
+    if (!chat.remote) throw new Error("Chat does not run on another machine")
+    const event: ChatEvent = {
+      v: STORE_VERSION,
+      type: "chat_remote_set",
+      timestamp: Date.now(),
+      chatId,
+      remote,
     }
     await this.append(this.chatsLogPath, event)
   }

@@ -37,9 +37,15 @@ function orchestration(context: { orchestration?: ChatOrchestrator }) {
 
 type Run = { provider?: AgentProvider; model?: string; effort?: string; planMode?: boolean }
 
-const getContext = z.strictObject({})
+const getContext = z.strictObject({
+  machine: z.string().optional().describe("One of the names in machines. Returns that machine's projects, providers and models instead of this one's."),
+})
 
-const listChats = z.strictObject({
+/** For list_chats and read_chat. A chat there is read there, as it is: tool calls and all. */
+const READ_MACHINE_DESCRIPTION = "Another of the user's machines, a name from get_context's machines: reads its chats, every one, not only those started from here. Each comes with link, the path that opens it here, read-only: link to that, not the chat id."
+
+export const listChats = z.strictObject({
+  machine: z.string().optional().describe(READ_MACHINE_DESCRIPTION),
   projectId: z.string().optional().describe("Only chats in this project."),
   query: z.string().optional().describe("Text to find in titles and each chat's latest messages."),
   status: z.enum(["idle", "running", "needs_input", "waiting_on_subagent", "waiting_on_subchats", "completed", "failed", "cancelled"]).optional()
@@ -50,8 +56,9 @@ const listChats = z.strictObject({
   offset: z.number().int().min(0).optional(),
 })
 
-const readChat = z.strictObject({
+export const readChat = z.strictObject({
   chatId: z.string(),
+  machine: z.string().optional().describe(`${READ_MACHINE_DESCRIPTION} chatId is then that machine's id for the chat.`),
   after: z.number().int().min(-1).optional().describe("Entries after this index, oldest first. -1 reads from the start."),
   before: z.number().int().min(0).optional().describe("The latest entries before this index."),
   textOffset: z.number().int().min(0).optional().describe("With after: start the first entry at this character. next sets it to finish a cut entry."),
@@ -86,7 +93,8 @@ const createChat = z.strictObject({
   subchat: z.boolean().optional().describe("Default true: its result is sent back to this chat when it finishes, and stopping this chat stops it. false makes an independent chat for the user."),
   showInSidebar: z.boolean().optional().describe(SHOW_IN_SIDEBAR_DESCRIPTION),
   delegator: z.boolean({ error: DELEGATOR_REQUIRED("create_chat") }).describe(DELEGATOR_DESCRIPTION),
-  projectId: z.string().optional().describe("Defaults to this chat's project."),
+  projectId: z.string().optional().describe("Defaults to this chat's project. With machine: required, a project on that machine."),
+  machine: z.string().optional().describe("Runs the chat on another of the user's machines: a name from get_context's machines, which only the account's main machine has. Needs projectId, and takes that machine's models. It is a sub-chat like any other, and reports here."),
   ...runOptions,
 })
 
@@ -178,27 +186,34 @@ const deleteSchedule = z.strictObject({
 export const ORCHESTRATION_TOOLS: readonly KannaToolDefinition[] = [
   {
     name: "get_context",
-    description: "Where you are in Kanna: this chat's id, project, provider and model; the other projects; the providers and models a chat can run on (a model like `name-{low|high}` stands for the ids `name-low` and `name-high`: fill the braces with one option to get a model id); the current time; and cli, the shell command that runs any Kanna tool (JSON out), for scripts. With Token Saver Mode on, `efficiency` has each provider's plan-budget posture (headroom, limiting meter, reset, whether the reset is assumed) and the recommended provider, model and effort for light, standard and deep work: use it to choose a sub-chat's provider, model and effort.",
+    description: "Where you are in Kanna: this chat's id, project, provider and model; the other projects; the providers and models a chat can run on (a model like `name-{low|high}` stands for the ids `name-low` and `name-high`: fill the braces with one option to get a model id); the current time; and cli, the shell command that runs any Kanna tool (JSON out), for scripts. On the account's main machine it also lists machines, the user's other machines a chat can be started on. With Token Saver Mode on, `efficiency` has each provider's plan-budget posture (headroom, limiting meter, reset, whether the reset is assumed) and the recommended provider, model and effort for light, standard and deep work: use it to choose a sub-chat's provider, model and effort.",
     schema: getContext,
-    async execute(_input, context) {
+    async execute(input, context) {
+      const { machine } = getContext.parse(input)
+      // Another machine's answer is its own, and `cli` is not a command there.
+      if (machine !== undefined) return reply(await orchestration(context).getMachineContext(machine))
       // Every tool is a command too (kanna-tool-cli.ts); this install's path to it.
-      return reply({ ...orchestration(context).getContext(context.chatId), cli: `${kannaCliCommand()} <tool>` })
+      return reply({ ...(await orchestration(context).getContext(context.chatId)), cli: `${kannaCliCommand()} <tool>` })
     },
   },
   {
     name: "list_chats",
-    description: "List Kanna chats, newest first, with each one's status. Covers every project unless projectId is given.",
+    description: "List Kanna chats, newest first, with each one's status. Covers every project unless projectId is given. With machine, another machine's chats.",
     schema: listChats,
     async execute(input, context) {
-      return reply(orchestration(context).listChats(listChats.parse(input)))
+      const { machine, ...filters } = listChats.parse(input)
+      if (machine !== undefined) return reply(await orchestration(context).listMachineChats(machine, filters))
+      return reply(orchestration(context).listChats(filters))
     },
   },
   {
     name: "read_chat",
-    description: "Read a chat: its status, sub-chats, queue and transcript. Entries come whole, up to 50,000 characters a call. One longer than what is left is cut, marked truncated, and finished by passing next back. Each entry has an index. With no position given, returns the latest entries. after reads forward from an index, before reads back from one, and lastTurns keeps to the latest turns (1 is the last turn). kinds filters entries: the default is what was said (prompts, reports, the agent's text, failures and stops); [\"reply\"] is just the agent's final reply in each turn; add tool_call and tool_result for tool inputs and outputs. next and earlier, when present, are the arguments for the page after and the page before.",
+    description: "Read a chat: its status, sub-chats, queue and transcript. Entries come whole, up to 50,000 characters a call. One longer than what is left is cut, marked truncated, and finished by passing next back. Each entry has an index. With no position given, returns the latest entries. after reads forward from an index, before reads back from one, and lastTurns keeps to the latest turns (1 is the last turn). kinds filters entries: the default is what was said (prompts, reports, the agent's text, failures and stops); [\"reply\"] is just the agent's final reply in each turn; add tool_call and tool_result for tool inputs and outputs. next and earlier, when present, are the arguments for the page after and the page before. A chat running on another machine is read there; with machine, any chat on that machine.",
     schema: readChat,
     async execute(input, context) {
-      return reply(orchestration(context).readChat(readChat.parse(input)))
+      const { machine, ...position } = readChat.parse(input)
+      if (machine !== undefined) return reply(await orchestration(context).readMachineChat(machine, position))
+      return reply(await orchestration(context).readChatForAgent(position))
     },
   },
   {
@@ -206,8 +221,8 @@ export const ORCHESTRATION_TOOLS: readonly KannaToolDefinition[] = [
     description: "Start a new chat for new work, with a first message, on any provider and model, and a title naming that work (required). Returns at once. By default it is a sub-chat of this one: its reply arrives here as a message when its turn ends. If it is still waiting on work it handed off, the message says so and another follows when that work comes back.",
     schema: createChat,
     async execute(input, context) {
-      const { message, title, subchat, showInSidebar, delegator, projectId, ...run } = createChat.parse(input)
-      return reply(await orchestration(context).createChat(context.chatId, { message, title, subchat, showInSidebar, delegator, projectId, ...(run as Run) }))
+      const { message, title, subchat, showInSidebar, delegator, projectId, machine, ...run } = createChat.parse(input)
+      return reply(await orchestration(context).createChat(context.chatId, { message, title, subchat, showInSidebar, delegator, projectId, machine, ...(run as Run) }))
     },
   },
   {

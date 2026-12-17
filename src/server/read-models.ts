@@ -17,6 +17,8 @@ import type { WorkingTreeProbe } from "./diff-store"
 import type { ProjectRepoLabel } from "./worktree-probe"
 import type { ChatRecord, StoreState, TouchedFile } from "./events"
 import { resolveLocalPath } from "./paths"
+import { linkChatMachine, shownChatTitle } from "./peer-link-machine"
+import { parsePeerSessionToken } from "./peer-turn"
 import { SERVER_PROVIDERS } from "./provider-catalog"
 import { buildTranscriptOutline } from "../shared/transcript-window"
 import type { ChatTurnFolds, TranscriptOutlineEntry } from "../shared/types"
@@ -38,8 +40,9 @@ export function deriveStatus(chat: ChatRecord, activeStatus?: KannaStatus): Kann
   // waiting is one they leave alone.
   if (activeStatus === "waiting_on_subagent" && chat.lastTurnOutcome === "failed") return "failed"
   if (activeStatus) return activeStatus
-  // Cut short by a shutdown and about to be picked back up: in flight to
-  // `list_chats`, so not finished here either.
+  // A shutdown cut its turn short and the next boot restarts it
+  // (resume-turns.ts). Until it has, the chat is still at work: read as idle
+  // in that gap, a machine watching it would take the turn for finished.
   if (chat.resumePending) return "starting"
   if (chat.lastTurnOutcome === "failed") return "failed"
   return "idle"
@@ -87,6 +90,8 @@ function canForkChat(
   drainingChatIds: Set<string>,
 ) {
   if (!chat.provider) return false
+  // Its conversation is on another machine (`AgentCoordinator.forkChat` refuses it).
+  if (chat.remote) return false
   // Cursor has no fork/branch primitive, so forking would silently start a fresh session.
   if (chat.provider === "cursor") return false
   if (!chat.sessionToken && !chat.pendingForkSessionToken) return false
@@ -279,11 +284,13 @@ export function deriveSidebarData(
         const uncommittedWork = dirtyTree != null
           && (chat.touchedFiles?.some((file) => isTouchLive(file, dirtyTree)) ?? false)
         const status = deriveStatus(chat, activeStatuses.get(chat.id))
+        const peerMachine = linkChatMachine(chat)
+        const remoteChatId = chat.remote ? parsePeerSessionToken(chat.sessionToken)?.chatId : undefined
         return {
           _id: chat.id,
           _creationTime: chat.createdAt,
           chatId: chat.id,
-          title: chat.title,
+          title: shownChatTitle(chat),
           status,
           unread: chat.unread,
           ...(chat.doneAt ? { done: true, doneAt: chat.doneAt } : {}),
@@ -314,6 +321,9 @@ export function deriveSidebarData(
           // server that sends it from one that predates it.
           hidden: Boolean(chat.hidden),
           ...(chat.delegator ? { delegator: true as const } : {}),
+          ...(chat.remote ? { remoteMachine: chat.remote.machine } : {}),
+          ...(remoteChatId ? { remoteChatId } : {}),
+          ...(peerMachine ? { peerMachine } : {}),
         }
       })
   }
@@ -493,7 +503,7 @@ export function deriveChatSnapshot(
     chatId: chat.id,
     projectId: project.id,
     localPath: project.localPath,
-    title: chat.title,
+    title: shownChatTitle(chat),
     status,
     ...waitingOnField(status, waitingOn),
     ...(queuePaused ? { queuePaused: true as const } : {}),

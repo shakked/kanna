@@ -1283,6 +1283,22 @@ export interface SidebarChatRow {
   delegator?: true
   /** With `status: "waiting_on_subagent"`, and only then: how many of what. */
   waitingOn?: WaitingOn
+  /**
+   * The subdomain of the account's machine this chat runs on, when that is
+   * not this one: a chat started with `machine` (`ChatRecord.remote`).
+   */
+  remoteMachine?: string
+  /**
+   * With `remoteMachine`: the chat's id on that machine, once its first turn
+   * has started there. A link to the chat ("Copy Link") opens it there,
+   * where the work runs, and not this machine's mirror of it.
+   */
+  remoteChatId?: string
+  /**
+   * The subdomain of the machine this chat stands for: the link chat through
+   * which another machine's chats start chats here (`ChatRecord.peerMachine`).
+   */
+  peerMachine?: string
 }
 
 /**
@@ -2909,6 +2925,28 @@ export interface ChatRuntime {
    * whether it still exists, are the sidebar's to give, as for `parentChatId`.
    */
   forkedFrom?: ChatForkOrigin
+  /**
+   * Set when the transcript is a chat on another machine of the account,
+   * relayed by this one (server/peer-relay.ts). `chatId` and `projectId`
+   * above stay this machine's; these name the chat where it runs.
+   */
+  remote?: ChatRuntimeRemote
+}
+
+export interface ChatRuntimeRemote {
+  /** The machine's subdomain. */
+  machine: string
+  chatId: string
+  projectId: string
+  /** The project's path on that machine: what the transcript's file paths are relative to. */
+  localPath: string
+  /**
+   * True for a chat this machine started there (a delegated sub-chat, which
+   * this machine messages and stops). False for one opened to read only.
+   */
+  delegated: boolean
+  /** Where a person opens the chat on that machine, when known. */
+  appUrl?: string
 }
 
 export interface ChatForkOrigin {

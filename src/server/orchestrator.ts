@@ -10,12 +10,18 @@ import type {
   TranscriptEntry,
 } from "../shared/types"
 import { stripSystemMessages } from "../shared/message-preview"
+import { peerViewChatId } from "../shared/peer-view"
 import { getCodexReasoningOptions, providerHasKannaTools } from "../shared/types"
 import { buildAgentToAgentNote, type AgentToAgentTurn } from "./agent-to-agent"
 import type { ChatChange, ChatCommands } from "./chat-commands"
 import type { EventStore } from "./event-store"
-import type { ChatRecord } from "./events"
+import type { ChatRecord, ChatRemote } from "./events"
 import { renderToolResultContent } from "./handoff"
+import { FLEET_UNAVAILABLE_ERROR, NOT_MAIN_ERROR, PeerCallError, type PeerClient } from "./peer-client"
+import { createSecretsInbox } from "./peer-secrets"
+import { parsePeerSessionToken } from "./peer-turn"
+import type { SecretsService } from "./secrets"
+import { linkChatMachine } from "./peer-link-machine"
 import { compactModelIds, getServerProviderCatalog, normalizeServerModel, SERVER_PROVIDERS } from "./provider-catalog"
 import { buildEfficiencyContext, buildTokenSaverNotice, type TokenSaverSource } from "./token-efficiency"
 import {
@@ -71,10 +77,12 @@ export const NEW_CHAT_REQUIRED = "set_schedule needs newChat to create a schedul
 /** A chat with no parent is in no task log, so a list is the only place it is shown. */
 const UNLISTED_ORPHAN_ERROR = "A chat that is not a sub-chat of this one has to be in the sidebar: nothing else would show it. Leave showInSidebar unset, or keep the chat a sub-chat."
 
-/** Agent-created chats nest at most this deep below a chat the user started. */
+/**
+ * Agent-created chats nest at most this deep below a chat the user started.
+ * How many run at once is deliberately not capped (T3 Code has no such cap
+ * either): a delegator fanning out work kept hitting one and retrying.
+ */
 export const MAX_CHAT_DEPTH = 3
-/** Chats one user-started chat can have running under it at once, at any depth. */
-export const MAX_LIVE_CHATS = 8
 
 /** How far back a chat's final message is looked for. */
 const TAIL_ENTRIES = 400
@@ -133,6 +141,13 @@ interface OrchestratorArgs {
   closeOutGraceMs?: number
   /** Token Saver Mode's inputs, read when a delegator asks. Absent: the mode is off. */
   tokenSaver?: () => TokenSaverSource
+  /**
+   * Reaches the account's other machines (`peer-client.ts`). Without it, as
+   * in tests and on a machine that never paired, nothing here delegates.
+   */
+  peer?: PeerClient
+  /** This machine's secrets, for `importSecret`. A getter: no keychain is touched until one is imported. */
+  secrets?: () => SecretsService
 }
 
 /**
@@ -188,6 +203,8 @@ export interface AgentChatSummary {
   hidden?: true
   /** It hands work to the chats under it instead of doing it. See `ChatRecord.delegator`. */
   delegator?: true
+  /** Its work runs on this other machine of the account. See `ChatRecord.remote`. */
+  machine?: string
   /** Settings staged for its next turn (`update_chat`). See `ChatNextRun`. */
   nextRun?: { provider: AgentProvider; model?: string; effort?: string; planMode: boolean }
   forkedFromChatId?: string
@@ -433,6 +450,10 @@ export class ChatOrchestrator {
   private readonly closeOuts = new Map<string, { ready: boolean; timer?: ReturnType<typeof setTimeout> }>()
   private readonly closeOutGraceMs: number
   private readonly tokenSaver: (() => TokenSaverSource) | undefined
+  private readonly peer: PeerClient | null
+  private readonly secrets: (() => SecretsService) | null
+  /** The keys a secret imported from another machine is encrypted to on its way here. */
+  private readonly secretsInbox = createSecretsInbox()
   private childIndex: { version: number; byParent: Map<string, ChatRecord[]> } | null = null
   private bootSweep: ReturnType<typeof setTimeout> | null = null
 
@@ -445,6 +466,8 @@ export class ChatOrchestrator {
     this.now = args.now ?? Date.now
     this.closeOutGraceMs = args.closeOutGraceMs ?? CLOSE_OUT_GRACE_MS
     this.tokenSaver = args.tokenSaver
+    this.peer = args.peer ?? null
+    this.secrets = args.secrets ?? null
     this.schedules = new ScheduleRunner({
       store: this.store,
       fire: (schedule) => this.fireSchedule(schedule),
@@ -627,6 +650,16 @@ export class ChatOrchestrator {
     return parent && !parent.archivedAt ? parent : null
   }
 
+  /**
+   * Where a chat's work stands, by id, for the main machine's socket on this
+   * one: the status its tools report, which counts queues, draining,
+   * sub-chats and a resume to come (peer-handler.ts `turnState`).
+   */
+  turnStatusOf(chatId: string): AgentChatStatus | null {
+    const chat = this.store.getChat(chatId)
+    return chat ? this.statusOf(chat) : null
+  }
+
   private statusOf(chat: ChatRecord): AgentChatStatus {
     if (this.agent.getActiveStatuses().get(chat.id) === "waiting_for_user") return "needs_input"
     if (this.hasTurnInFlight(chat)) return "running"
@@ -652,6 +685,7 @@ export class ChatOrchestrator {
       ...(chat.adopted ? { adopted: true as const } : {}),
       ...(chat.hidden ? { hidden: true as const } : {}),
       ...(chat.delegator ? { delegator: true as const } : {}),
+      ...(chat.remote ? { machine: chat.remote.machine } : {}),
       ...(chat.nextRun ? { nextRun: summarizeNextRun(chat.nextRun) } : {}),
       ...(chat.forkedFromChatId ? { forkedFromChatId: chat.forkedFromChatId } : {}),
       ...(chat.createdByChatId ? { createdByChatId: chat.createdByChatId } : {}),
@@ -740,25 +774,13 @@ export class ChatOrchestrator {
   }
 
   /**
-   * Refuses a new chat that would nest too deep or run too many at once.
-   * Both are counted from the chat the user started, across every chat the
-   * agents under it created, so a sub-chat cannot get round a limit by
-   * starting chats of its own.
+   * Refuses a new chat that would nest too deep. Depth is counted along
+   * `createdByChatId` up to the chat the user started, so a sub-chat cannot
+   * get round it by starting chats of its own.
    */
-  private checkBudget(actorChatId: string) {
-    const chain = this.creationChain(actorChatId)
-    if (chain.length > MAX_CHAT_DEPTH) {
+  private checkDepth(actorChatId: string) {
+    if (this.creationChain(actorChatId).length > MAX_CHAT_DEPTH) {
       throw new Error(`Chats started by agents can nest ${MAX_CHAT_DEPTH} deep, and this chat is already at that depth. Do the work here instead.`)
-    }
-    const rootId = chain[chain.length - 1]!.id
-    let live = 0
-    for (const chat of this.store.state.chatsById.values()) {
-      if (chat.deletedAt || !chat.createdByChatId || chat.id === rootId) continue
-      const chatChain = this.creationChain(chat.id)
-      if (chatChain[chatChain.length - 1]!.id === rootId && this.isLive(chat.id)) live += 1
-    }
-    if (live >= MAX_LIVE_CHATS) {
-      throw new Error(`${live} chats started from this conversation are still running, which is the limit. End this turn, and the next one to finish wakes this chat with its report and frees a place. Or stop one with cancel_chat.`)
     }
   }
 
@@ -832,13 +854,15 @@ export class ChatOrchestrator {
 
   // ── Reads ──────────────────────────────────────────────────────────────
 
-  getContext(actorChatId: string) {
-    const chat = this.requireChat(actorChatId)
-    const project = this.store.getProject(chat.projectId)
+  /**
+   * The part of `get_context` that is about this machine and no chat: what
+   * another machine is told when it asks what it can start here
+   * (`peer-handler.ts`).
+   */
+  peerContext() {
     return {
       now: iso(this.now()),
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      chat: { ...this.summarize(chat), projectPath: project?.localPath },
       projects: this.store.listProjects().map((entry) => ({
         projectId: entry.id,
         title: entry.sidebarTitle ?? entry.title,
@@ -852,7 +876,30 @@ export class ChatOrchestrator {
         efforts: entry.efforts.map((effort) => effort.id),
         supportsPlanMode: entry.supportsPlanMode,
       })),
-      limits: { maxDepth: MAX_CHAT_DEPTH, maxLiveChats: MAX_LIVE_CHATS },
+      limits: { maxDepth: MAX_CHAT_DEPTH },
+    }
+  }
+
+  async getContext(actorChatId: string) {
+    const chat = this.requireChat(actorChatId)
+    const project = this.store.getProject(chat.projectId)
+    const { now, timeZone, ...machineContext } = this.peerContext()
+    // Offered only on the account's main machine: no other may delegate, and
+    // an agent shown machines it cannot use would try them.
+    const fleet = await this.peer?.fleet()
+    return {
+      now,
+      timeZone,
+      chat: { ...this.summarize(chat), projectPath: project?.localPath },
+      ...machineContext,
+      ...(fleet?.isMain ? {
+        machines: fleet.targets.map((entry) => ({
+          name: entry.subdomain,
+          title: entry.name,
+          online: entry.online,
+          kind: entry.kind ?? "local",
+        })),
+      } : {}),
       efficiency: this.getEfficiency(),
     }
   }
@@ -874,6 +921,196 @@ export class ChatOrchestrator {
       now: this.now(),
       catalog: (provider) => SERVER_PROVIDERS.find((entry) => entry.id === provider),
     })
+  }
+
+  /**
+   * `get_context` with `machine`: that machine's own answer. Its projects
+   * and models are what a chat started there is given, and they are not this
+   * machine's.
+   */
+  async getMachineContext(name: string) {
+    const machine = await this.requireTarget(name)
+    return { machine, ...(await this.peer!.callPeer(machine, "get_context", {}) as Record<string, unknown>) }
+  }
+
+  /**
+   * The machine as kanna.sh names it, when this machine may hand it work.
+   * Being main is the whole rule, and so the whole guard against work passed
+   * on from machine to machine: a worker is never main.
+   */
+  private async requireTarget(name: string) {
+    return (await this.requireTargetEntry(name)).subdomain
+  }
+
+  private async requireTargetEntry(name: string) {
+    const fleet = await this.peer?.fleet()
+    // Not knowing is not the same as not being main, and the agent should
+    // try again rather than tell the user to change main.
+    if (fleet?.unavailable) throw new Error(FLEET_UNAVAILABLE_ERROR)
+    if (!fleet?.isMain) throw new Error(NOT_MAIN_ERROR)
+    const machine = name.trim().toLowerCase()
+    const entry = fleet.targets.find((target) => target.subdomain === machine)
+    if (!entry) {
+      throw new Error(`"${name}" is not a machine this one can delegate to. get_context lists the machines.`)
+    }
+    return entry
+  }
+
+  /**
+   * A target that serves reads of any of its chats (peerApi 2). An older one
+   * serves only the chats this machine started there, and has no
+   * `list_chats`, so it is told apart before the call rather than by a 404
+   * that could as well mean the chat is gone.
+   */
+  private async requireReadableTarget(name: string) {
+    const entry = await this.requireTargetEntry(name)
+    if ((entry.peerApi ?? 0) < 2) {
+      throw new Error(`${entry.subdomain} runs a Kanna from before its chats could be listed or read from another machine. Update Kanna on ${entry.subdomain}.`)
+    }
+    return entry.subdomain
+  }
+
+  /** `list_chats` with `machine`: that machine's chats, all of them, as it lists them. */
+  async listMachineChats(name: string, input: Omit<Parameters<ChatOrchestrator["listChats"]>[0], "machine">) {
+    const machine = await this.requireReadableTarget(name)
+    try {
+      const answer = await this.peer!.callPeer(machine, "list_chats", input) as { chats?: Array<{ chatId?: unknown }> }
+      // `link` opens the chat here, read-only, relayed from that machine
+      // (peer-relay.ts): the one to give the user, since the chat id alone
+      // means nothing on this machine.
+      const chats = Array.isArray(answer.chats)
+        ? answer.chats.map((chat) => typeof chat?.chatId === "string" ? { ...chat, link: `/chat/${peerViewChatId(machine, chat.chatId)}` } : chat)
+        : answer.chats
+      return { machine, ...answer, chats }
+    } catch (error) {
+      // Reported as new enough and serving no such tool: a heartbeat from
+      // before a downgrade. The same words as the check above.
+      if (error instanceof PeerCallError && error.status === 404) {
+        throw new Error(`${machine} runs a Kanna from before its chats could be listed from another machine. Update Kanna on ${machine}.`)
+      }
+      throw error
+    }
+  }
+
+  /** `read_chat` with `machine`: any chat on that machine, read there. */
+  async readMachineChat(name: string, input: Parameters<ChatOrchestrator["readChat"]>[0]) {
+    const machine = await this.requireReadableTarget(name)
+    return { ...(await this.callRead(machine, input)), link: `/chat/${peerViewChatId(machine, input.chatId)}` }
+  }
+
+  private async callRead(machine: string, input: Parameters<ChatOrchestrator["readChat"]>[0]) {
+    try {
+      return { machine, ...(await this.peer!.callPeer(machine, "read_chat", input) as Record<string, unknown>) }
+    } catch (error) {
+      if (error instanceof PeerCallError && error.status === 404) {
+        throw new Error(`${machine} has no chat ${input.chatId}.`)
+      }
+      throw error
+    }
+  }
+
+  /**
+   * `read_chat` as an agent calls it. A chat whose work runs on another
+   * machine holds only its replies here (`peer-turn.ts`), so its transcript
+   * is read there, tool calls and all. While that machine cannot be reached,
+   * what this machine kept is the answer, and says so.
+   */
+  async readChatForAgent(input: Parameters<ChatOrchestrator["readChat"]>[0]) {
+    const chat = this.requireChat(input.chatId)
+    const remoteChatId = chat.remote ? parsePeerSessionToken(chat.sessionToken)?.chatId : undefined
+    if (!chat.remote || !remoteChatId) return this.readChat(input)
+    try {
+      // The creator scope lets any worker answer this one: this machine started the chat.
+      const machine = await this.requireTarget(chat.remote.machine)
+      return { ...(await this.callRead(machine, { ...input, chatId: remoteChatId })), remoteChatId }
+    } catch (error) {
+      if (error instanceof PeerCallError && error.final) throw error
+      return {
+        ...this.readChat(input),
+        remoteUnavailable: `${chat.remote.machine} could not be read (${error instanceof Error ? error.message : String(error)}), so this is what this machine kept of the chat: its replies, not its tool calls.`,
+      }
+    }
+  }
+
+  /** `list_secrets` with `machine`: the names of that machine's secrets, by project. It sends no value. */
+  async listMachineSecrets(name: string) {
+    const machine = await this.requireTarget(name)
+    try {
+      return await this.peer!.callPeer(machine, "list_secrets", {})
+    } catch (error) {
+      // A machine with no such tool answers 404, like any path it does not serve.
+      if (error instanceof PeerCallError && error.status === 404) {
+        throw new Error(`${machine} runs a Kanna from before its secrets could be listed from another machine. Update Kanna on ${machine}.`)
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Copies a secret from a chat this one handed work to into this chat's
+   * project. The other half of `secret-chain.ts`: a delegate reads its
+   * delegator's secrets as it works, and a delegator takes one its delegate
+   * made, on purpose and by name. The agent sees neither value.
+   *
+   * The chat can be anywhere under this one, on this machine or another.
+   * From another machine the value comes sealed to a key made here
+   * (`peer-secrets.ts`), and needs no turn running there: this machine can
+   * call that one whenever it likes.
+   *
+   * It never replaces. What a delegate hands back is less trusted than what
+   * this project already runs on, and a chat on another machine must not be
+   * able to swap a secret this one relies on by naming it the same.
+   */
+  async importSecret(actorChatId: string, input: { chatId: string; key: string; as?: string }) {
+    if (!this.secrets) throw new Error("Secrets aren't available in this session.")
+    const actor = this.requireChat(actorChatId)
+    const target = this.requireChat(input.chatId)
+    if (!this.isParentOf(target.id, actorChatId)) {
+      throw new Error(`Chat ${target.id} is not under this chat. A secret can be imported only from a chat this one handed work to, or one below it.`)
+    }
+    const project = this.store.getProject(actor.projectId)
+    if (!project) throw new Error("This chat's project is gone.")
+    const secrets = this.secrets()
+    const name = input.as ?? input.key
+    if ((await secrets.list(project.id)).some((secret) => secret.key === name)) {
+      throw new Error(`${name} is already saved for this project, and import_secret replaces nothing. Pass as with another name.`)
+    }
+    let value: string
+    if (target.remote) {
+      value = await this.readRemoteSecret(target, input.key)
+    } else {
+      if (!(await secrets.list(target.projectId)).some((secret) => secret.key === input.key)) {
+        throw new Error(`No secret named ${input.key} is saved for chat ${target.id}'s project. list_secrets in that chat names what is.`)
+      }
+      value = (await secrets.read(target.projectId, [input.key]))[input.key]!
+    }
+    await secrets.set({ id: project.id, localPath: project.localPath }, name, value, { chatId: actorChatId })
+    return {
+      imported: name,
+      key: input.key,
+      fromChatId: target.id,
+      ...(target.remote ? { machine: target.remote.machine } : {}),
+    }
+  }
+
+  private async readRemoteSecret(target: ChatRecord, key: string) {
+    const machine = await this.requireTarget(target.remote!.machine)
+    const remoteChatId = parsePeerSessionToken(target.sessionToken)?.chatId
+    if (!remoteChatId) throw new Error(`Chat ${target.id} has not started on ${machine} yet, so it has saved nothing there.`)
+    // One key for this one answer: what comes back for another chat or
+    // another name does not open with it.
+    const owner = `${machine}\n${remoteChatId}\n${key}`
+    let sealed: unknown
+    try {
+      sealed = await this.peer!.callPeer(machine, "get_secret", { chatId: remoteChatId, key, sealTo: this.secretsInbox.issue(owner).key })
+    } catch (error) {
+      // The chat is gone there, or the machine has no such tool: both are a 404.
+      if (error instanceof PeerCallError && error.status === 404) {
+        throw new Error(`${machine} has no such chat any more, or runs a Kanna from before a secret could be imported from it.`)
+      }
+      throw error
+    }
+    return this.secretsInbox.open(sealed, { from: machine, to: this.peer!.self() ?? "", chatId: remoteChatId, keys: [key] }, owner)[key]!
   }
 
   listChats(input: {
@@ -973,10 +1210,13 @@ export class ChatOrchestrator {
     const { candidates } = selected
     const page = forward ? candidates.slice(0, limit) : candidates.slice(-limit)
 
-    // Tool bodies live in the sidecar. One read for the whole page.
-    const toolIds = page.filter((row) => row.kind === "tool_call" || row.kind === "tool_result").map((row) => row.entry._id)
-    const whole = new Map(this.store.getEntriesById(chat.id, toolIds).map((entry) => [entry._id, entry]))
-    const textOf = (row: ReadableRow) => readableText(whole.get(row.entry._id) ?? row.entry)
+    // Tool bodies live in the sidecar, read one row at a time as the budget
+    // reaches it: a page can stop at its first entry, and reading every
+    // body up front fetched up to `limit` of them for nothing.
+    const textOf = (row: ReadableRow) => {
+      if (row.kind !== "tool_call" && row.kind !== "tool_result") return readableText(row.entry)
+      return readableText(this.store.getEntriesById(chat.id, [row.entry._id])[0] ?? row.entry)
+    }
 
     let budget = READ_TOTAL_TEXT_LIMIT
     const entries: ReadChatEntry[] = []
@@ -1014,6 +1254,15 @@ export class ChatOrchestrator {
     const earlier: ReadChatPosition | undefined = first && candidates.some((row) => row.index < first.index)
       ? { before: first.index, ...filters }
       : undefined
+    // Read forward to the end with nothing left over: every entry up to here
+    // was looked at, matched or not. A caller that keeps a cursor moves it
+    // here, so a long run of tool rows it does not ask for is not walked
+    // again on its next read. Not for "reply": whether text at the end is a
+    // reply depends on what comes after it.
+    const scanned = upper - 1
+    const scannedThrough = forward && !next && !kinds.has("reply") && scanned > (last?.index ?? input.after!)
+      ? scanned
+      : undefined
 
     return {
       chat: this.summarize(chat),
@@ -1031,6 +1280,7 @@ export class ChatOrchestrator {
       transcriptEntries: total,
       ...(next ? { next } : {}),
       ...(earlier ? { earlier } : {}),
+      ...(scannedThrough !== undefined ? { scannedThrough } : {}),
     }
   }
 
@@ -1086,8 +1336,16 @@ export class ChatOrchestrator {
      * other chat follows Delegator mode, as the user's own do (`ChatCommands.create`).
      */
     delegator?: boolean
+    /** Runs it on another machine of the account, in `projectId` there. See `createRemoteChat`. */
+    machine?: string
+    /**
+     * The id to give it. No tool takes one: the peer handler names the chat
+     * a repeated call must not make twice (`peer-handler.ts`).
+     */
+    chatId?: string
   }) {
     const caller = this.requireChat(actorChatId)
+    if (input.machine !== undefined) return this.createRemoteChat(caller, { ...input, machine: input.machine })
     // A delegator's chats are always under it. See the note at the top.
     const subchat = this.isDelegating(caller) ? true : input.subchat ?? true
     const hidden = input.showInSidebar === undefined ? subchat : !input.showInSidebar
@@ -1096,7 +1354,7 @@ export class ChatOrchestrator {
     if (!this.store.getProject(projectId)) {
       throw new Error(`Project ${projectId} not found. get_context lists the projects.`)
     }
-    this.checkBudget(actorChatId)
+    this.checkDepth(actorChatId)
     const run = this.resolveRun(actorChatId, input, {
       provider: caller.provider,
       model: caller.lastModel,
@@ -1109,12 +1367,120 @@ export class ChatOrchestrator {
     const created = await this.commands.create(projectId, {
       createdByChatId: actorChatId,
       ...(subchat ? { parentChatId: actorChatId } : {}),
-    }, { hidden, ...(input.delegator !== undefined ? { delegator: input.delegator } : {}) })
+    }, {
+      hidden,
+      ...(input.delegator !== undefined ? { delegator: input.delegator } : {}),
+      ...(input.chatId !== undefined ? { chatId: input.chatId } : {}),
+    })
     const chat = this.requireChat(created.result.chatId)
     if (input.title?.trim()) await this.commands.rename(chat.id, input.title)
     await this.send(actorChatId, chat, input.message, run, { report: subchat })
     this.push(created.changed!)
     return this.summarize(this.requireChat(chat.id))
+  }
+
+  /**
+   * A chat whose work runs on another machine. Here it is an ordinary hidden
+   * sub-chat, so its report, its place in the task log and the parent's wait
+   * all work as for any other. What differs is its turn (`peer-turn.ts`),
+   * which the coordinator picks by `ChatRecord.remote`.
+   *
+   * The provider, model and effort are the worker's to check: its catalog is
+   * not this machine's, so they are passed on as given. The plan-mode
+   * ceiling is this machine's rule, and is applied here.
+   */
+  private async createRemoteChat(caller: ChatRecord, input: RunOptions & {
+    message: string
+    title?: string
+    projectId?: string
+    subchat?: boolean
+    showInSidebar?: boolean
+    delegator?: boolean
+    machine: string
+  }) {
+    const machine = await this.requireTarget(input.machine)
+    if (!input.projectId) {
+      throw new Error(`create_chat with machine needs projectId: a project on ${machine}. get_context with machine lists them.`)
+    }
+    // Its result has nowhere to go but back here, and stopping it from here
+    // is the only handle this machine has on it.
+    if (input.subchat === false) throw new Error("A chat on another machine is always a sub-chat of this one. Leave subchat unset.")
+    this.checkDepth(caller.id)
+    const planMode = this.remotePlanMode(caller.id, input.planMode)
+    const remote: ChatRemote = {
+      machine,
+      projectId: input.projectId,
+      delegator: Boolean(input.delegator),
+      ...(input.provider !== undefined ? { provider: input.provider } : {}),
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(planMode !== undefined ? { planMode } : {}),
+    }
+    const created = await this.commands.create(caller.projectId, {
+      createdByChatId: caller.id,
+      parentChatId: caller.id,
+      // Never a delegator here: there is no agent on this machine to delegate.
+    }, { hidden: input.showInSidebar !== true, delegator: false, remote })
+    const chat = this.requireChat(created.result.chatId)
+    if (input.title?.trim()) await this.commands.rename(chat.id, input.title)
+    await this.send(caller.id, chat, input.message, this.localRunFor(chat, remote, caller), { report: true })
+    this.push(created.changed!)
+    return this.summarize(this.requireChat(chat.id))
+  }
+
+  /** The plan-mode ceiling of `resolveRun`, for a chat on another machine. Undefined leaves the worker's chat as it is. */
+  private remotePlanMode(actorChatId: string, requested: boolean | undefined) {
+    if (!this.agent.isPlanning(actorChatId)) return requested
+    if (requested === false) {
+      throw new Error("This chat is in plan mode, so a chat it starts or messages must be in plan mode too.")
+    }
+    return true
+  }
+
+  /**
+   * What a remote chat's turn is started with on this machine. None of it
+   * picks what runs: the peer turn sends `remote` and ignores these. The
+   * provider is only the label the chat record carries here, so it is one
+   * this machine knows.
+   */
+  private localRunFor(chat: ChatRecord, remote: ChatRemote, caller?: ChatRecord): ReturnType<ChatOrchestrator["resolveRun"]> {
+    const named = SERVER_PROVIDERS.find((entry) => entry.id === remote.provider)?.id
+    return {
+      provider: named ?? chat.provider ?? caller?.provider ?? "claude",
+      model: undefined,
+      modelOptions: undefined,
+      effort: undefined,
+      planMode: remote.planMode ?? chat.planMode,
+      autoPlan: false,
+    }
+  }
+
+  /**
+   * Run settings a message or `update_chat` names for a chat on another
+   * machine. They are kept on the chat (`ChatRecord.remote`), where its next
+   * turn reads them, and are not checked against this machine's catalog: a
+   * model only the worker has is the worker's to accept. Returns the settings
+   * to put back if what follows fails, or null when nothing changed.
+   */
+  private async stageRemoteRun(actorChatId: string, chat: ChatRecord, requested: RunOptions) {
+    const previous = chat.remote!
+    const planMode = this.remotePlanMode(actorChatId, requested.planMode)
+    const next: ChatRemote = { ...previous }
+    // As in `resolveRun`: a model belongs to its provider and an effort to its model.
+    if (requested.provider !== undefined && requested.provider !== previous.provider) {
+      next.provider = requested.provider
+      delete next.model
+      delete next.effort
+    }
+    if (requested.model !== undefined && requested.model !== previous.model) {
+      next.model = requested.model
+      delete next.effort
+    }
+    if (requested.effort !== undefined) next.effort = requested.effort
+    if (planMode !== undefined) next.planMode = planMode
+    if (JSON.stringify(next) === JSON.stringify(previous)) return null
+    await this.store.setChatRemote(chat.id, next)
+    return previous
   }
 
   async forkChat(actorChatId: string, input: RunOptions & {
@@ -1136,7 +1502,7 @@ export class ChatOrchestrator {
     const hidden = input.showInSidebar === undefined ? subchat : !input.showInSidebar
     if (hidden && !subchat) throw new Error(UNLISTED_ORPHAN_ERROR)
     if (input.delegator) this.checkCanDelegate(input.provider ?? source.provider)
-    this.checkBudget(actorChatId)
+    this.checkDepth(actorChatId)
     const forked = await this.commands.fork(source.id, {
       createdByChatId: actorChatId,
       ...(subchat ? { parentChatId: actorChatId } : {}),
@@ -1183,7 +1549,10 @@ export class ChatOrchestrator {
       throw new Error("A chat cannot message itself. Use set_schedule to send this chat a message later.")
     }
     const target = this.requireChat(input.chatId)
-    const run = this.resolveRun(actorChatId, input, this.ownRun(target))
+    // A chat on another machine keeps its own run settings, written just
+    // before the send (`stageRemoteRun`). Only the refusal comes this early.
+    if (target.remote) this.remotePlanMode(actorChatId, input.planMode)
+    const localRun = target.remote ? null : this.resolveRun(actorChatId, input, this.ownRun(target))
     // Before the send: the turn it starts is told who its parent is, and the
     // report it earns is addressed by the link.
     const delegating = this.isDelegating(this.requireChat(actorChatId))
@@ -1204,6 +1573,8 @@ export class ChatOrchestrator {
       await this.commands.rename(target.id, title)
       this.push({ sidebar: true, chatIds: [target.id] })
     }
+    const formerRemote = target.remote ? await this.stageRemoteRun(actorChatId, target, input) : null
+    const run = localRun ?? this.localRunFor(target, this.requireChat(target.id).remote!)
     let sent: { queuedMessageId?: string }
     try {
       sent = await this.send(actorChatId, target, input.message, run, {
@@ -1214,6 +1585,7 @@ export class ChatOrchestrator {
     } catch (error) {
       // The caller is told the send failed, so nothing of it may remain.
       if (previousTitle !== null) await this.commands.rename(target.id, previousTitle).catch(() => {})
+      if (formerRemote) await this.store.setChatRemote(target.id, formerRemote).catch(() => {})
       await adoption?.undo().catch(() => {})
       throw error
     }
@@ -1259,10 +1631,9 @@ export class ChatOrchestrator {
    * `ChatRecord.adopted`. The one refusal is a chat above the actor, which
    * would close the parent chain into a loop.
    *
-   * The depth limit and the live-chat budget are not checked. Both count
-   * chats an agent created, and this creates none: the adopted chat, and
-   * every chat under it, goes on counting against whichever conversation
-   * created it.
+   * The depth limit is not checked. It counts chats an agent created, and
+   * this creates none: the adopted chat, and every chat under it, keeps the
+   * depth it has under whichever conversation created it.
    */
   private async adopt(actorChatId: string, target: ChatRecord, options?: { forced?: boolean }) {
     if (target.parentChatId === actorChatId) return null
@@ -1395,7 +1766,10 @@ export class ChatOrchestrator {
     const staging = input.provider !== undefined || input.model !== undefined || input.effort !== undefined || input.planMode !== undefined
     // The rules a message's settings follow, the plan-mode ceiling among them:
     // a chat in plan mode cannot stage its way out of it, its own next turn included.
-    const run = staging ? this.resolveRun(actorChatId, input, this.ownRun(chat)) : null
+    // For a chat on another machine they go on the chat itself, where its
+    // next turn reads them, and there is nothing to stage here.
+    if (staging && chat.remote) await this.stageRemoteRun(actorChatId, chat, input)
+    const run = staging && !chat.remote ? this.resolveRun(actorChatId, input, this.ownRun(chat)) : null
     const flipsRole = input.delegator !== undefined && input.delegator !== Boolean(chat.delegator)
     if (flipsRole && input.delegator) this.checkCanDelegate(run?.provider ?? chat.provider)
     const changes: Array<ChatChange | null> = []
@@ -1918,7 +2292,13 @@ export class ChatOrchestrator {
       const parentNote = chat?.parentChatId !== source.chatId
         ? ""
         : ` It ${chat.adopted ? "adopted" : "started"} this chat, and your final reply is sent back to it when you finish.`
-      notices.push(`<system-message>This message was sent by the agent in Kanna chat "${sender?.title ?? "unknown"}" (chat id ${source.chatId}), not typed by the user.${parentNote}${agentNote}</system-message>`)
+      // A link chat stands for another machine (`peer-handler.ts`), and its
+      // title is only that machine's name, so the notice says what it is.
+      const senderMachine = sender ? linkChatMachine(sender) : undefined
+      const sentBy = senderMachine
+        ? `an agent on ${senderMachine}, another of this account's machines, through Kanna chat "${sender!.title}"`
+        : `the agent in Kanna chat "${sender?.title ?? "unknown"}"`
+      notices.push(`<system-message>This message was sent by ${sentBy} (chat id ${source.chatId}), not typed by the user.${parentNote}${agentNote}</system-message>`)
     } else if (source?.kind === "report") {
       notices.push("<system-message>This is Kanna reporting on chats you started, not a message from the user. Carry on with what you were doing for the user.</system-message>")
     } else if (source?.kind === "schedule") {

@@ -8,6 +8,7 @@ import {
   buildConcurrentAgentsNotice,
   buildPromptText,
   buildSteeredMessageContent,
+  claudeCanUseTool,
   claudeLaunchOptions,
   claudeSystemPrompt,
   claudeToolset,
@@ -2822,6 +2823,58 @@ describe("session restore on lost native session", () => {
     expect(store.messages.filter((entry) => entry.kind === "session_restored")).toHaveLength(1)
     expect(sentContents[1]).toBe("and again")
   })
+
+  test("the codex lost-session preflight starts the session with the turn's Kanna tools", async () => {
+    const chat = createFakeChat("chat-1", "project-1", "Old codex conversation")
+    chat.provider = "codex"
+    chat.sessionToken = "codex-thread-old"
+    const store = createFakeStore({ chats: [chat] })
+    store.messages.push(timestamped({ kind: "user_prompt", content: "earlier question" }))
+
+    const startSessionCalls: Array<{ customTools?: unknown; env?: Record<string, string> }> = []
+    const fakeCodexManager = {
+      getSessionPids: () => new Map<string, number>(),
+      async startSession(args: { customTools?: unknown; env?: Record<string, string> }) {
+        startSessionCalls.push(args)
+        return { sessionToken: "codex-thread-old", resumeFellBack: false }
+      },
+      stopSession() {},
+      async startTurn(): Promise<HarnessTurn> {
+        async function* stream() {
+          yield {
+            type: "transcript" as const,
+            entry: timestamped({ kind: "result", subtype: "success", isError: false, durationMs: 0, result: "" }),
+          }
+        }
+        return { provider: "codex", stream: stream(), interrupt: async () => {}, close: () => {} }
+      },
+    }
+
+    const coordinator = new AgentCoordinator({
+      store: store as never,
+      onStateChange: () => {},
+      codexManager: fakeCodexManager as never,
+      toolGateway: { register: () => ({ KANNA_TOOLS_AUTH: "chat-1-auth" }), revoke() {}, close() {} },
+    })
+
+    await coordinator.send({
+      type: "chat.send",
+      chatId: "chat-1",
+      provider: "codex",
+      content: "continue please",
+      model: "gpt-5.4",
+    })
+    await waitFor(() => store.turnFinishedCount === 1)
+
+    // The first call starts the process the turn then reuses, so it must
+    // carry the tools: a later call with them finds a live session and
+    // returns early, and Codex never sees them.
+    expect(startSessionCalls.length).toBeGreaterThan(0)
+    for (const call of startSessionCalls) {
+      expect(call.env).toEqual({ KANNA_TOOLS_AUTH: "chat-1-auth" })
+      expect(call.customTools).toBeDefined()
+    }
+  })
 })
 
 describe("AgentCoordinator restart resume", () => {
@@ -4201,5 +4254,166 @@ describe("disable pre-configured MCP servers", () => {
     await waitFor(() => store.turnFinishedCount === 2)
     expect(sessionArgs).toEqual([{ disablePreconfiguredMcp: true }, { disablePreconfiguredMcp: false }])
     coordinator.dispose()
+  })
+})
+
+describe("prompts for the user in a turn another chat's agent started", () => {
+  const SENDER = { kind: "agent" as const, chatId: "parent-1" }
+  const QUESTION = {
+    kind: "tool" as const,
+    toolKind: "ask_user_question" as const,
+    toolName: "AskUserQuestion",
+    toolId: "question-1",
+    input: { questions: [{ question: "Which region?" }] },
+  }
+  const PLAN = {
+    kind: "tool" as const,
+    toolKind: "exit_plan_mode" as const,
+    toolName: "ExitPlanMode",
+    toolId: "plan-1",
+    input: { plan: "## Plan" },
+  }
+
+  /** The orchestrator's rule, without the rest of it: an agent's message is agent-to-agent. */
+  function fakeOrchestration() {
+    const asked: Array<string | undefined> = []
+    return {
+      asked,
+      orchestration: {
+        isAgentToAgent: (_chatId: string, source?: { kind: string }) => {
+          asked.push(source?.kind)
+          return source?.kind === "agent"
+        },
+        buildTurnNotices: () => [],
+        getChatsWaitingOnSubchats: () => [],
+        countSubchatsHolding: () => 0,
+        armReportForQueuedMessage: () => {},
+        handleBackgroundWorkStarted: () => {},
+        getChildActivities: () => [],
+      },
+    }
+  }
+
+  /** A Codex turn that makes one request for the user and reports how it went. */
+  function codexAsking(tool: typeof QUESTION | typeof PLAN) {
+    const outcomes: Array<{ result?: unknown; error?: string }> = []
+    let release!: () => void
+    const manager = {
+      getSessionPids: () => new Map<string, number>(),
+      async startSession() {},
+      async startTurn(args: { onToolRequest: (request: any) => Promise<unknown> }): Promise<HarnessTurn> {
+        async function* stream() {
+          yield { type: "transcript" as const, entry: timestamped({ kind: "tool_call", tool }) }
+          void args.onToolRequest({ tool }).then(
+            (result) => { outcomes.push({ result }) },
+            (error: Error) => { outcomes.push({ error: error.message }) },
+          )
+          await new Promise<void>((resolve) => { release = resolve })
+        }
+        return { provider: "codex", stream: stream(), interrupt: async () => release(), close: () => {} }
+      },
+    }
+    return { manager, outcomes }
+  }
+
+  test("a question fails at once with the refusal, recorded as the call's error, and the chat never waits", async () => {
+    const { manager, outcomes } = codexAsking(QUESTION)
+    const store = createFakeStore()
+    const agent = new AgentCoordinator({ store: store as never, onStateChange: () => {}, codexManager: manager as never })
+    agent.orchestration = fakeOrchestration().orchestration as never
+
+    await agent.send({ type: "chat.send", chatId: "chat-1", provider: "codex", content: "deploy" }, { source: SENDER })
+    await waitFor(() => outcomes.length === 1)
+
+    expect(outcomes[0]!.error).toStartWith("Another chat sent you this work")
+    expect(outcomes[0]!.error).toContain("put the question in your final reply and end your turn")
+    expect(agent.getPendingTool("chat-1")).toBeNull()
+    expect(store.messages.find((entry) => entry.kind === "tool_result" && entry.toolId === "question-1"))
+      .toMatchObject({ isError: true, content: outcomes[0]!.error })
+    await agent.cancel("chat-1")
+  })
+
+  test("the user's own turn still asks, and waits", async () => {
+    const { manager, outcomes } = codexAsking(QUESTION)
+    const agent = new AgentCoordinator({ store: createFakeStore() as never, onStateChange: () => {}, codexManager: manager as never })
+    agent.orchestration = fakeOrchestration().orchestration as never
+
+    await agent.send({ type: "chat.send", chatId: "chat-1", provider: "codex", content: "deploy" })
+    await waitFor(() => agent.getPendingTool("chat-1")?.toolKind === "ask_user_question")
+    expect(outcomes).toEqual([])
+    await agent.cancel("chat-1")
+  })
+
+  test("a plan the sender asked for is refused approval; one the agent chose to make goes ahead", async () => {
+    for (const planMode of [true, false]) {
+      const { manager, outcomes } = codexAsking(PLAN)
+      const agent = new AgentCoordinator({ store: createFakeStore() as never, onStateChange: () => {}, codexManager: manager as never })
+      agent.orchestration = fakeOrchestration().orchestration as never
+      await agent.send({ type: "chat.send", chatId: "chat-1", provider: "codex", content: "plan it", planMode }, { source: SENDER })
+      await waitFor(() => outcomes.length === 1)
+      if (planMode) {
+        expect(outcomes[0]!.error).toContain("Give the plan as your final reply and end your turn")
+      } else {
+        // Claude's Auto Plan: refused, it would stay read-only in later turns.
+        expect(outcomes[0]!.result).toEqual({ confirmed: true })
+      }
+      await agent.cancel("chat-1")
+    }
+  })
+
+  test("Grok's refusal goes back as the next turn, from the same sender", async () => {
+    const turns: string[] = []
+    const outcomes: string[] = []
+    const fakeGrokManager = {
+      async startTurn(args: { content: string; onToolRequest?: (request: any) => Promise<unknown> }): Promise<HarnessTurn> {
+        turns.push(args.content)
+        const first = turns.length === 1
+        async function* stream() {
+          // Headless Grok in plan mode asks at the end of its turn (`deferToUser`).
+          if (first) {
+            yield { type: "transcript" as const, entry: timestamped({ kind: "tool_call", tool: QUESTION }) }
+            await args.onToolRequest!({ tool: QUESTION }).catch((error: Error) => { outcomes.push(error.message) })
+          }
+          yield { type: "transcript" as const, entry: timestamped({ kind: "result", subtype: "success", isError: false, durationMs: 0, result: "" }) }
+        }
+        return { provider: "grok", stream: stream(), interrupt: async () => {}, close: () => {} }
+      },
+    }
+    const { orchestration, asked } = fakeOrchestration()
+    const agent = new AgentCoordinator({ store: createFakeStore() as never, onStateChange: () => {}, grokManager: fakeGrokManager as never })
+    agent.orchestration = orchestration as never
+
+    await agent.send({ type: "chat.send", chatId: "chat-1", provider: "grok", content: "plan it", planMode: true }, { source: SENDER })
+    await waitFor(() => turns.length === 2)
+
+    expect(outcomes).toHaveLength(1)
+    expect(turns[1]).toStartWith(outcomes[0]!)
+    // Both turns were decided for the agent that sent the work.
+    expect(asked).toEqual(["agent", "agent"])
+    await waitFor(() => agent.activeTurns.size === 0)
+  })
+
+  test("a delegated turn resumed after a restart is still refused", async () => {
+    const { manager, outcomes } = codexAsking(QUESTION)
+    const store = createFakeStore()
+    store.chat.provider = "codex"
+    store.chat.sessionToken = "thread-1"
+    store.messages.push(timestamped({ kind: "user_prompt", content: "deploy", source: SENDER }))
+    const agent = new AgentCoordinator({ store: store as never, onStateChange: () => {}, codexManager: manager as never })
+    agent.orchestration = fakeOrchestration().orchestration as never
+
+    expect(await agent.resumeInterruptedTurn("chat-1")).toBe(true)
+    await waitFor(() => outcomes.length === 1)
+    expect(outcomes[0]!.error).toStartWith("Another chat sent you this work")
+    await agent.cancel("chat-1")
+  })
+
+  test("Claude's hook denies a refused call, with the refusal as the message", async () => {
+    const canUseTool = claudeCanUseTool(async () => { throw new Error("Another chat sent you this work.") })
+    const decision = await canUseTool("AskUserQuestion", { questions: [{ question: "Which region?" }] }, { toolUseID: "question-1", signal: new AbortController().signal } as never)
+    expect(decision).toEqual({ behavior: "deny", message: "Another chat sent you this work." })
+    // Every other tool is untouched.
+    expect(await canUseTool("Bash", { command: "ls" }, { toolUseID: "bash-1", signal: new AbortController().signal } as never))
+      .toEqual({ behavior: "allow", updatedInput: { command: "ls" } })
   })
 })

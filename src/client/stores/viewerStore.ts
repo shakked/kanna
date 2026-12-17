@@ -5,7 +5,7 @@ import type { VisualizationArtifact } from "../../shared/visualization"
 import type { ChatJumpTarget } from "../lib/chat-navigation"
 import { generateUUID } from "../lib/utils"
 import { viewerLevelBelow } from "../lib/viewer-levels"
-import { settledChatViewer, useRightSidebarStore, type ChatViewerState } from "./rightSidebarStore"
+import { isStaleChatViewer, settledChatViewer, useRightSidebarStore, type ChatViewerState } from "./rightSidebarStore"
 
 /**
  * The one viewer: what the elevated card beside (or over) the chat is
@@ -30,8 +30,13 @@ export interface ViewerAttachment {
 
 export type ViewerItem =
   | { kind: "diff"; projectId: string; path: string }
-  /** A file in the project, as it is on disk: `path` relative to the project, `line` to jump to. */
-  | { kind: "file"; projectId: string; path: string; line?: number }
+  /**
+   * A file in the project, as it is on disk: `path` relative to the project,
+   * `line` to jump to. With `chatId`, a file in the project of that chat, which
+   * runs on another machine (`runtime.remote`): read through the chat, and
+   * shown on whatever project the page is on.
+   */
+  | { kind: "file"; projectId: string; path: string; line?: number; chatId?: string }
   | { kind: "attachment"; attachment: ViewerAttachment }
   | { kind: "chart"; payload: ChartToolPayload }
   /** An inline visualization at full size. A second copy of the saved document, not the one in the transcript. */
@@ -121,7 +126,21 @@ interface ViewerState {
    * desktop, where it is the list of the delegator's chats.
    */
   floor: ViewerFloor | null
+  /**
+   * The page is on `chatId`. The chat left gets its viewer stamped as last
+   * seen now; the one arrived at drops a viewer out of sight for longer than
+   * `VIEWER_RESTORE_WINDOW_MS`, or else is unstamped, since it shows again.
+   */
   setChat: (chatId: string | null) => void
+  /** The page's viewer goes out of sight (tab hidden, page left, chat page unmounted): stamp it last seen now. */
+  markSeen: () => void
+  /**
+   * The page's viewer is back in sight (the chat arrived at, the tab shown
+   * again): dropped if it was last seen more than `VIEWER_RESTORE_WINDOW_MS`
+   * ago, else unstamped. Never called while it is on screen, so it never
+   * shuts a panel being looked at.
+   */
+  markShown: () => void
   /**
    * Called by the page, after `setChat`. It leaves the pane as it was, open
    * or shut, like any chat's: the navbar's button puts the floor in it.
@@ -208,10 +227,29 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
   setChat: (chatId) => {
     const chatKey = chatKeyOf(chatId)
     const leaving = get().chatKey
-    if (chatKey === leaving) return
-    // The chat you're leaving reopens where its review had got to.
-    updateViewer(leaving, settledChatViewer)
-    set({ chatKey, chatJump: null })
+    const now = Date.now()
+    if (chatKey !== leaving) {
+      // The chat you're leaving reopens where its review had got to.
+      updateViewer(leaving, (viewer) => ({ ...settledChatViewer(viewer), seenAt: now }))
+      set({ chatKey, chatJump: null })
+    }
+    // The same chat too: the chat page mounting again.
+    get().markShown()
+  },
+  markSeen: () => {
+    const now = Date.now()
+    updateViewer(get().chatKey, (viewer) => ({ ...viewer, seenAt: now }))
+  },
+  markShown: () => {
+    const { chatKey } = get()
+    const viewer = currentViewer(chatKey)
+    if (!viewer || viewer.seenAt === undefined) return
+    if (isStaleChatViewer(viewer, Date.now())) {
+      useRightSidebarStore.getState().setChatViewer(chatKey, null)
+      return
+    }
+    const { seenAt: _seenAt, ...shown } = viewer
+    useRightSidebarStore.getState().setChatViewer(chatKey, shown)
   },
   open: (item, options) => {
     const { chatKey } = get()
@@ -226,7 +264,9 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
       : isChatTrailItem(current.item)
         ? { item: current.item }
         : current.returnTo
-    useRightSidebarStore.getState().setChatViewer(chatKey, {
+    // Shuts any viewer left open in another chat (`openChatViewer`): only the
+    // latest panel survives, so old chats don't pile up panels to close.
+    useRightSidebarStore.getState().openChatViewer(chatKey, {
       item,
       expanded: options?.expanded || expanded,
       ...(options?.expanded && !expanded ? { expandedBefore: false } : {}),

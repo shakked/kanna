@@ -39,10 +39,15 @@ import { LOG_PREFIX } from "../shared/branding"
 import { KannaToolRuntime, KannaToolEventFilter, type KannaToolHost } from "./kanna-tools"
 import type { KannaToolGateway } from "./kanna-tool-gateway"
 import { SecretsService } from "./secrets"
+import { SecretChain } from "./secret-chain"
 import type { ChatOrchestrator } from "./orchestrator"
 import { createClaudeKannaTools } from "./kanna-tool-adapters"
+import { buildPromptRefusal } from "./agent-to-agent"
+import type { PeerClient } from "./peer-client"
+import { startPeerTurn } from "./peer-turn"
+import type { PeerSocketPool } from "./peer-socket-pool"
 import { EventStore } from "./event-store"
-import { STRUCTURED_RESULT_TOOL_KINDS } from "./events"
+import { STRUCTURED_RESULT_TOOL_KINDS, type ChatRemote } from "./events"
 import type { AnalyticsReporter } from "./analytics"
 import { NoopAnalyticsReporter } from "./analytics"
 import { CodexAppServerManager } from "./codex-app-server"
@@ -266,12 +271,23 @@ interface ActiveTurn {
   delegator: boolean
   status: KannaStatus
   pendingTool: PendingToolRequest | null
-  postToolFollowUp: { content: string; planMode: boolean } | null
+  /** `source` rides along so the follow-up turn is sent by whoever sent this one. */
+  postToolFollowUp: { content: string; planMode: boolean; source?: MessageSource } | null
+  /**
+   * Another chat's agent sent the message that started this turn
+   * (`ChatOrchestrator.isAgentToAgent`), so nobody is there to answer a
+   * prompt and `requestToolInput` refuses every one. Decided once per turn.
+   */
+  agentToAgent?: boolean
+  /** Who sent the message that started it, when not the user. */
+  source?: MessageSource
   hasFinalResult: boolean
   cancelRequested: boolean
   cancelRecorded: boolean
   /** The user approved this turn's plan, so it is no longer read-only whatever `planMode` says. */
   planExited?: boolean
+  /** A peer turn: the work runs on another machine (`ChatRecord.remote`). See `cancel`. */
+  remote?: true
 }
 
 interface ClaudeSessionHandle {
@@ -422,6 +438,18 @@ export interface AgentCoordinatorArgs {
    * Without it (tests), harnesses get no tool credential in their environment.
    */
   toolGateway?: KannaToolGateway
+  /**
+   * Reaches the account's other machines, for the turns of chats that run on
+   * one (`peer-turn.ts`). Without it such a chat's turn fails with a reason.
+   */
+  peer?: Pick<PeerClient, "callPeer" | "self">
+  /** How often a peer turn reads the worker's chat. Tests shorten it. */
+  peerPollMs?: number
+  /**
+   * This machine's sockets on its workers. A peer turn waits on the worker's
+   * word over one, and reads on a timer when there is none (`peer-turn.ts`).
+   */
+  peerSockets?: Pick<PeerSocketPool, "subscribe">
   /**
    * Probe whether a provider's native session artifact still exists on disk.
    * Injectable so tests can force a "missing" session without touching the
@@ -1092,6 +1120,77 @@ export function subagentHooks(
   }
 }
 
+/**
+ * Claude's permission hook. Every tool runs except the two that wait on the
+ * user, which go to `onToolRequest` (`AgentCoordinator.requestToolInput`).
+ */
+export function claudeCanUseTool(onToolRequest: (request: HarnessToolRequest) => Promise<unknown>): CanUseTool {
+  return async (toolName, input, options) => {
+    if (toolName !== "AskUserQuestion" && toolName !== "ExitPlanMode") {
+      return {
+        behavior: "allow",
+        updatedInput: input,
+      }
+    }
+
+    const tool = normalizeToolCall({
+      toolName,
+      toolId: options.toolUseID,
+      input: (input ?? {}) as Record<string, unknown>,
+    })
+
+    if (tool.toolKind !== "ask_user_question" && tool.toolKind !== "exit_plan_mode") {
+      return {
+        behavior: "deny",
+        message: "Unsupported tool request",
+      }
+    }
+
+    let result: unknown
+    try {
+      result = await onToolRequest({ tool })
+    } catch (error) {
+      // A refused request (`requestToolInput`): the model reads the message
+      // as the tool's error.
+      return {
+        behavior: "deny",
+        message: error instanceof Error ? error.message : String(error),
+      } satisfies PermissionResult
+    }
+
+    if (tool.toolKind === "ask_user_question") {
+      const record = result && typeof result === "object" ? result as Record<string, unknown> : {}
+      return {
+        behavior: "allow",
+        updatedInput: {
+          ...(tool.rawInput ?? {}),
+          questions: record.questions ?? tool.input.questions,
+          answers: record.answers ?? result,
+        },
+      } satisfies PermissionResult
+    }
+
+    const record = result && typeof result === "object" ? result as Record<string, unknown> : {}
+    const confirmed = Boolean(record.confirmed)
+    if (confirmed) {
+      return {
+        behavior: "allow",
+        updatedInput: {
+          ...(tool.rawInput ?? {}),
+          ...record,
+        },
+      } satisfies PermissionResult
+    }
+
+    return {
+      behavior: "deny",
+      message: typeof record.message === "string"
+        ? `User wants to suggest edits to the plan: ${record.message}`
+        : "User wants to suggest edits to the plan before approving.",
+    } satisfies PermissionResult
+  }
+}
+
 async function startClaudeSession(args: {
   localPath: string
   model: string
@@ -1125,60 +1224,7 @@ async function startClaudeSession(args: {
   /** A cron or wakeup made or removed, or the CLI's list of them at a Stop. */
   onScheduledJob?: (report: ClaudeScheduledJobReport) => void
 }): Promise<ClaudeSessionHandle> {
-  const canUseTool: CanUseTool = async (toolName, input, options) => {
-    if (toolName !== "AskUserQuestion" && toolName !== "ExitPlanMode") {
-      return {
-        behavior: "allow",
-        updatedInput: input,
-      }
-    }
-
-    const tool = normalizeToolCall({
-      toolName,
-      toolId: options.toolUseID,
-      input: (input ?? {}) as Record<string, unknown>,
-    })
-
-    if (tool.toolKind !== "ask_user_question" && tool.toolKind !== "exit_plan_mode") {
-      return {
-        behavior: "deny",
-        message: "Unsupported tool request",
-      }
-    }
-
-    const result = await args.onToolRequest({ tool })
-
-    if (tool.toolKind === "ask_user_question") {
-      const record = result && typeof result === "object" ? result as Record<string, unknown> : {}
-      return {
-        behavior: "allow",
-        updatedInput: {
-          ...(tool.rawInput ?? {}),
-          questions: record.questions ?? tool.input.questions,
-          answers: record.answers ?? result,
-        },
-      } satisfies PermissionResult
-    }
-
-    const record = result && typeof result === "object" ? result as Record<string, unknown> : {}
-    const confirmed = Boolean(record.confirmed)
-    if (confirmed) {
-      return {
-        behavior: "allow",
-        updatedInput: {
-          ...(tool.rawInput ?? {}),
-          ...record,
-        },
-      } satisfies PermissionResult
-    }
-
-    return {
-      behavior: "deny",
-      message: typeof record.message === "string"
-        ? `User wants to suggest edits to the plan: ${record.message}`
-        : "User wants to suggest edits to the plan before approving.",
-    } satisfies PermissionResult
-  }
+  const canUseTool = claudeCanUseTool(args.onToolRequest)
 
   // A missing folder would surface as the SDK's "binary does not match this
   // system's libc" (claude-launch.ts), so it's caught here, by name.
@@ -1322,6 +1368,9 @@ export class AgentCoordinator {
   private readonly checkSessionArtifactFn: NonNullable<AgentCoordinatorArgs["checkSessionArtifact"]>
   private readonly disablePreconfiguredMcp: () => boolean
   private readonly toolGateway: KannaToolGateway | null
+  private readonly peer: Pick<PeerClient, "callPeer" | "self"> | null
+  private readonly peerSockets: Pick<PeerSocketPool, "subscribe"> | undefined
+  private readonly peerPollMs: number | undefined
   private secretsService: SecretsService | null
   private readonly getProviderDefaults: AgentCoordinatorArgs["getProviderDefaults"]
   private reportBackgroundError: ((message: string) => void) | null = null
@@ -1336,6 +1385,12 @@ export class AgentCoordinator {
   private claudeModelsReadAt = 0
   private readonly probeClaudeModelsFn: (cwd: string) => Promise<ClaudeSdkModelInfo[]>
   readonly activeTurns = new Map<string, ActiveTurn>()
+  /** Whose secrets a chat may use beyond its own project's. See `secret-chain.ts`. */
+  readonly secretChain = new SecretChain({
+    store: { getChat: (chatId) => this.store.getChat(chatId), getClientTranscript: (chatId, from) => this.store.getClientTranscript(chatId, from), getTranscriptLength: (chatId) => this.store.getTranscriptLength(chatId) },
+    secrets: () => this.secrets,
+    liveTurn: (chatId) => this.activeTurns.get(chatId) ?? null,
+  })
   readonly drainingStreams = new Map<string, { turn: HarnessTurn }>()
   /**
    * Delegated work per chat, keyed by the provider's agent id: a log that
@@ -1416,6 +1471,9 @@ export class AgentCoordinator {
     this.secretsService = args.secrets ?? null
     this.getProviderDefaults = args.getProviderDefaults
     this.getIdleSessionTimeoutMinutes = args.getIdleSessionTimeoutMinutes ?? (() => DEFAULT_IDLE_SESSION_TIMEOUT_MINUTES)
+    this.peer = args.peer ?? null
+    this.peerPollMs = args.peerPollMs
+    this.peerSockets = args.peerSockets
   }
 
   /** Made on first use, so a coordinator that never sees a secret never touches a keychain. */
@@ -2528,6 +2586,9 @@ export class AgentCoordinator {
     serviceTier?: "fast"
     sessionToken: string | null | undefined
     pendingForkSessionToken: string | null | undefined
+    customTools: KannaToolHost
+    env: Record<string, string> | undefined
+    disablePreconfiguredMcp: boolean
   }): Promise<boolean> {
     switch (args.provider) {
       case "claude": {
@@ -2551,6 +2612,10 @@ export class AgentCoordinator {
         // No token → nothing to resume; a fork in progress must not be disturbed.
         if (!args.sessionToken || args.pendingForkSessionToken) return false
         try {
+          // The turn reuses this process as is, so it starts with everything
+          // the turn's own call would pass. Without them, Codex ran the whole
+          // chat with no Kanna MCP server and no `kanna <tool>` credential in
+          // its shell.
           const started = await this.codexManager.startSession({
             chatId: args.chatId,
             cwd: args.cwd,
@@ -2558,6 +2623,9 @@ export class AgentCoordinator {
             serviceTier: args.serviceTier,
             sessionToken: args.sessionToken,
             pendingForkSessionToken: null,
+            customTools: args.customTools,
+            env: args.env,
+            disablePreconfiguredMcp: args.disablePreconfiguredMcp,
           })
           return started?.resumeFellBack === true
         } catch {
@@ -2637,6 +2705,15 @@ export class AgentCoordinator {
       await this.store.setChatNextRun(args.chatId, null)
     }
 
+    // A chat that runs on another machine has no agent here. Everything
+    // below is for one: the handoff and the lost-session check (which would
+    // clear the token that says which chat on the worker this is), skills,
+    // notices, the tools, and a provider session.
+    if (chat.remote) {
+      await this.startRemoteTurn(args, chat.remote)
+      return
+    }
+
     // Lazy: `getMessages` reads the whole payload sidecar (its own docstring
     // says it is "for export, handoff and fork, not for anything that runs per
     // push"), which measures 3 ms on a short chat and ~45 ms on a 2,300-entry
@@ -2669,6 +2746,40 @@ export class AgentCoordinator {
       ? await this.prepareProviderHandoff(args.chatId, previousProvider, args.provider, existingMessages())
       : null
 
+    const onToolRequest = (request: HarnessToolRequest) => this.requestToolInput(args.chatId, request)
+    let markToolsReady!: () => void
+    const toolsReady = new Promise<void>((resolve) => { markToolsReady = resolve })
+    const customTools: KannaToolHost = {
+      execute: async (name, input, signal) => {
+        await toolsReady
+        const active = this.activeTurns.get(args.chatId)
+        if (!active || active.cancelRequested) {
+          return { content: [{ type: "text", text: "Chat turn ended" }], isError: true }
+        }
+        active.customTools ??= new KannaToolRuntime({
+          chatId: args.chatId,
+          cwd: project.localPath,
+          dataDir: this.store.dataDir,
+          emit: async (entry) => {
+            await this.store.appendMessage(args.chatId, entry)
+            this.emitStateChange(args.chatId)
+          },
+          requestInput: (request, callSignal) => this.requestToolInput(args.chatId, request, callSignal),
+          secretChain: this.secretChain,
+          orchestration: this.orchestration ?? undefined,
+          projectId: project.id,
+          secrets: this.secrets,
+        })
+        return active.customTools.execute(name, input, signal)
+      },
+    }
+    // The same tools for `kanna <tool>` in the agent's shell, as this chat.
+    const toolEnv = this.toolGateway?.register(args.chatId, customTools)
+    // Also read here, so the setting reaches the next turn and never a running
+    // one. Only Claude and Codex can be started without the user's servers:
+    // cursor-agent, grok and agy have no launch option for it, and Pi has no MCP.
+    const disablePreconfiguredMcp = this.disablePreconfiguredMcp()
+
     // Same-provider session recovery: when we're NOT switching harnesses but
     // the provider's native session for this chat is gone (e.g. the CLI
     // garbage-collected its session file, or codex's resume fell back to a
@@ -2685,6 +2796,9 @@ export class AgentCoordinator {
         serviceTier: args.serviceTier,
         sessionToken: chat.sessionToken,
         pendingForkSessionToken: chat.pendingForkSessionToken,
+        customTools,
+        env: toolEnv,
+        disablePreconfiguredMcp,
       })
       ? await this.prepareSessionRestore(args.chatId, args.provider, existingMessages())
       : null
@@ -2707,35 +2821,6 @@ export class AgentCoordinator {
     if (shouldGenerateTitle) {
       void this.generateTitleInBackground(args.chatId, args.content, project.localPath, optimisticTitle ?? "New Chat")
     }
-
-    const onToolRequest = (request: HarnessToolRequest) => this.requestToolInput(args.chatId, request)
-    let markToolsReady!: () => void
-    const toolsReady = new Promise<void>((resolve) => { markToolsReady = resolve })
-    const customTools: KannaToolHost = {
-      execute: async (name, input, signal) => {
-        await toolsReady
-        const active = this.activeTurns.get(args.chatId)
-        if (!active || active.cancelRequested) {
-          return { content: [{ type: "text", text: "Chat turn ended" }], isError: true }
-        }
-        active.customTools ??= new KannaToolRuntime({
-          chatId: args.chatId,
-          cwd: project.localPath,
-          dataDir: this.store.dataDir,
-          emit: async (entry) => {
-            await this.store.appendMessage(args.chatId, entry)
-            this.emitStateChange(args.chatId)
-          },
-          requestInput: (request, callSignal) => this.requestToolInput(args.chatId, request, callSignal),
-          orchestration: this.orchestration ?? undefined,
-          projectId: project.id,
-          secrets: this.secrets,
-        })
-        return active.customTools.execute(name, input, signal)
-      },
-    }
-    // The same tools for `kanna <tool>` in the agent's shell, as this chat.
-    const toolEnv = this.toolGateway?.register(args.chatId, customTools)
 
     // Wire-only injections. The transcript above stores the user's typed text
     // verbatim; anything Kanna adds for the harness is applied here and never
@@ -2769,6 +2854,14 @@ export class AgentCoordinator {
     if (concurrentAgentsNotice) {
       wireContent = appendSystemMessageBlock(wireContent, concurrentAgentsNotice)
     }
+    // Who sent the message decides, once for the whole turn, whether anyone
+    // is there to answer a prompt. It is the message's source and not the
+    // chat's parent: a sub-chat, a chat another chat messages without adopting
+    // it, and a chat a peer machine's link chat drives with `subchat: false`
+    // all get their turns from an agent, and only the first has a parent. A
+    // turn the user starts in any of them, typing or steering, is theirs, so
+    // they are asked. See `requestToolInput`.
+    const agentToAgent = this.orchestration?.isAgentToAgent(args.chatId, args.source) ?? false
     // Orchestration: who sent this prompt when it was not the user, and which
     // sub-chats of this one are still running. The second matters most after a
     // steer, which ends the turn that was tracking them.
@@ -2792,10 +2885,6 @@ export class AgentCoordinator {
     // Read at each turn start, so a chat made a delegator mid-way is told on
     // its next turn.
     const delegator = Boolean(this.store.getChat(args.chatId)?.delegator)
-    // Also read here, so the setting reaches the next turn and never a running
-    // one. Only Claude and Codex can be started without the user's servers:
-    // cursor-agent, grok and agy have no launch option for it, and Pi has no MCP.
-    const disablePreconfiguredMcp = this.disablePreconfiguredMcp()
     let turn: HarnessTurn
     if (args.provider === "claude") {
       turn = await this.startClaudeTurn({
@@ -2874,7 +2963,7 @@ export class AgentCoordinator {
         agentCorrection: buildKannaAgentCorrection(antigravityAgentId),
         // Kanna, not the model, raises the plan approval, so the notice above
         // cannot stop it. See `agent-to-agent.ts`.
-        skipPlanApproval: this.orchestration?.isAgentToAgent(args.chatId, args.source) ?? false,
+        skipPlanApproval: agentToAgent,
         onToolRequest,
       })
     } else if (args.provider === "pi") {
@@ -2923,7 +3012,7 @@ export class AgentCoordinator {
         delegator,
         // Kanna, not the model, asks for a Codex plan to be approved, so the
         // notice above cannot stop that one. See `agent-to-agent.ts`.
-        skipPlanApproval: this.orchestration?.isAgentToAgent(args.chatId, args.source) ?? false,
+        skipPlanApproval: agentToAgent,
         onToolRequest,
       })
     }
@@ -2941,6 +3030,8 @@ export class AgentCoordinator {
       status: args.provider === "claude" ? "running" : "starting",
       pendingTool: null,
       postToolFollowUp: null,
+      agentToAgent,
+      ...(args.source ? { source: args.source } : {}),
       hasFinalResult: false,
       cancelRequested: false,
       cancelRecorded: false,
@@ -3003,6 +3094,72 @@ export class AgentCoordinator {
       return
     }
 
+    void this.runTurn(active)
+  }
+
+  /**
+   * The turn of a chat whose work runs on another machine: it forwards the
+   * prompt and mirrors the replies (`peer-turn.ts`). What the worker runs
+   * comes from `remote`, never from `args`: the model and effort there were
+   * fitted to this machine's catalog (`getProviderSettings`), and the
+   * worker's is its own.
+   */
+  private async startRemoteTurn(args: StartTurnArgs, remote: ChatRemote) {
+    if (!this.peer) throw new Error("This machine cannot reach the account's other machines.")
+    const chat = this.store.requireChat(args.chatId)
+    if (args.appendUserPrompt) {
+      await this.store.appendMessage(args.chatId, timestamped({
+        kind: "user_prompt",
+        content: args.content,
+        attachments: args.attachments,
+        steered: args.steered,
+        ...(args.source ? { source: args.source } : {}),
+      }))
+    }
+    await this.store.recordTurnStarted(args.chatId, remote.model ?? args.model)
+    // What the worker's chat may use of this side's secrets: this chat's
+    // project and its sender's (`secret-chain.ts`). Read after the prompt
+    // is in, which is what says who the sender is. A failure here must not
+    // cost the turn: the chat then sees no names, and can still ask.
+    const offered = await this.secretChain.names(args.chatId, true).then((names) => names.map((name) => name.key), () => [])
+    const turn = startPeerTurn({
+      provider: args.provider,
+      remote,
+      title: chat.title,
+      content: args.content,
+      sessionToken: chat.sessionToken,
+      steered: args.steered,
+      // Only a turn resumed after a restart starts without a prompt, and the
+      // worker has had that turn's prompt already.
+      resumed: !args.appendUserPrompt,
+      callPeer: this.peer.callPeer,
+      pollMs: this.peerPollMs,
+      self: this.peer.self() ?? undefined,
+      lend: (keys) => this.secretChain.lend(args.chatId, keys),
+      offered,
+      sockets: this.peerSockets,
+    })
+    const active: ActiveTurn = {
+      chatId: args.chatId,
+      provider: args.provider,
+      turn,
+      model: args.model,
+      effort: args.effort,
+      serviceTier: args.serviceTier,
+      planMode: args.planMode,
+      autoPlan: args.autoPlan,
+      delegator: false,
+      status: "running",
+      pendingTool: null,
+      postToolFollowUp: null,
+      ...(args.source ? { source: args.source } : {}),
+      hasFinalResult: false,
+      cancelRequested: false,
+      cancelRecorded: false,
+      remote: true,
+    }
+    this.activeTurns.set(args.chatId, active)
+    this.emitStateChange(args.chatId)
     void this.runTurn(active)
   }
 
@@ -3435,9 +3592,16 @@ export class AgentCoordinator {
       planMode: chat.planMode,
       autoPlan: chat.autoPlan,
     })
+    // The turn still works for whoever sent the prompt that started it. Were
+    // another chat's agent that sender, nobody is there to answer a prompt
+    // now either (`requestToolInput`). Once per resumed chat, at boot.
+    const lastPrompt = this.store.getMessages(chatId).slice().reverse().find((entry) => entry.kind === "user_prompt")
+    const lastSource = lastPrompt?.kind === "user_prompt" ? lastPrompt.source : undefined
+    const source = lastSource && this.orchestration?.isAgentToAgent(chatId, lastSource) ? lastSource : undefined
     await this.startTurnForChat({
       chatId,
       provider: chat.provider,
+      ...(source ? { source } : {}),
       content: RESUME_AFTER_RESTART_MESSAGE,
       attachments: [],
       model: settings.model,
@@ -3458,6 +3622,11 @@ export class AgentCoordinator {
     }
     if (!chat.sessionToken && !chat.pendingForkSessionToken) {
       throw new Error("Chat has no session to fork")
+    }
+    // The conversation is on the worker, and a copy made here would be a
+    // transcript with nothing behind it.
+    if (chat.remote) {
+      throw new Error("A chat that runs on another machine cannot be forked.")
     }
 
     // A running chat is forkable: the fork branches from the last completed
@@ -3836,6 +4005,7 @@ export class AgentCoordinator {
             // Codex-only path; carry the turn's mode through unchanged.
             autoPlan: active.autoPlan,
             appendUserPrompt: false,
+            ...(active.postToolFollowUp.source ? { source: active.postToolFollowUp.source } : {}),
           })
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
@@ -3974,10 +4144,16 @@ export class AgentCoordinator {
     // This is best-effort — the turn is already removed from active state above,
     // and runTurn()'s finally block will also call close().
     try {
-      await Promise.race([
-        active.turn.interrupt(),
-        new Promise((resolve) => setTimeout(resolve, 5_000)),
-      ])
+      // A peer turn's interrupt stops the chat on the worker, which only a
+      // stop asks for. A steer replaces this turn with a message to that
+      // same chat, and a shutdown comes back to it, so for those the turn
+      // only stops reading (`close`, below) and the worker's chat runs on.
+      if (!active.remote || stopped) {
+        await Promise.race([
+          active.turn.interrupt(),
+          new Promise((resolve) => setTimeout(resolve, 5_000)),
+        ])
+      }
     } catch {
       // interrupt() failed — force close
     }
@@ -3988,6 +4164,7 @@ export class AgentCoordinator {
     const active = this.activeTurns.get(chatId)
     if (!active || active.cancelRequested) throw new Error("Chat turn ended")
     signal?.throwIfAborted()
+    if (active.agentToAgent) return this.refuseToolInput(active, request)
     if (active.pendingTool) throw new Error("Another tool is waiting for user input")
     return new Promise<unknown>((resolve) => {
       const pending: PendingToolRequest = {
@@ -4013,6 +4190,42 @@ export class AgentCoordinator {
       active.status = "waiting_for_user"
       this.emitStateChange(chatId)
     })
+  }
+
+  /**
+   * A prompt for the user in a turn another chat's agent started. Nobody is
+   * watching, so it would wait for good, and so would the chat that sent the
+   * work. This is the one place every such prompt is refused, on every
+   * provider: each one's adapter turns the throw into the tool's failure
+   * (Claude's `canUseTool` denies, Codex answers with it, a Kanna tool
+   * returns it as its error). See `agent-to-agent.ts`.
+   */
+  private async refuseToolInput(active: ActiveTurn, request: HarnessToolRequest): Promise<unknown> {
+    const { tool } = request
+    // Claude under Auto Plan put itself in plan mode, and only an approved
+    // ExitPlanMode lets it out. Refused, it would stay read-only into every
+    // later turn of the session, so its plan goes ahead, as the note tells
+    // it to. A turn the sender put in plan mode is refused below instead.
+    if (tool.toolKind === "exit_plan_mode" && !active.planMode) {
+      const approved = { confirmed: true }
+      if (request.resultOwner !== "tool") {
+        await this.store.appendMessage(active.chatId, timestamped({ kind: "tool_result", toolId: tool.toolId, content: approved }))
+      }
+      return approved
+    }
+    const message = buildPromptRefusal(tool.toolKind)
+    // A Kanna tool records its own result; the rest are recorded here, as
+    // `respondTool` records an answer.
+    if (request.resultOwner !== "tool") {
+      await this.store.appendMessage(active.chatId, timestamped({ kind: "tool_result", toolId: tool.toolId, content: message, isError: true }))
+      // Their CLI ended its turn on the call and takes the answer as the next
+      // prompt (`respondTool`), so the refusal goes the same way.
+      if (active.provider === "grok" || active.provider === "antigravity") {
+        active.postToolFollowUp = { content: message, planMode: active.planMode, source: active.source }
+      }
+    }
+    this.emitStateChange(active.chatId)
+    throw new Error(message)
   }
 
   /**
